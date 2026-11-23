@@ -1,0 +1,19 @@
+[toolchain]
+anchor_version = "0.31.1"
+
+[features]
+resolution = true
+skip-lint = false
+
+[programs.localnet]
+agent_vault = "6SduG7xMxjzcBX9GWfpnF2Cfq1nBJpygsKRTCqTqP7Gu"
+
+[programs.devnet]
+agent_vault = "6SduG7xMxjzcBX9GWfpnF2Cfq1nBJpygsKRTCqTqP7Gu"
+
+[provider]
+cluster = "localnet"
+wallet = "./keys/admin.json"
+
+[scripts]
+test = "echo 'no ts tests; see server integration'"

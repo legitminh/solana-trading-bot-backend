@@ -1,0 +1,107 @@
+# Tallyhand backend
+
+Rust API server, Postgres, and the `agent_vault` Solana program for automated trading agents.
+
+```
+Phantom wallet ──signs──▶ agent_vault program (on-chain)  ◀──signs trade── agent key
+      │                    vault PDA per (owner, agent)                       ▲
+      │                    · owner: deposit / configure / withdraw / close     │
+      ▼                    · agent: trade ≤ cap, once per interval            │
+ SvelteKit app ──HTTP──▶ agent-server (axum) ──▶ Postgres                    │
+                          · users, sessions, agents (encrypted keys), events   │
+                          · scheduler wakes running agents ────────────────────┘
+```
+
+- **Users** sign up with Google, GitHub, or email and password (argon2). No wallet is needed until an agent is funded. OAuth uses the authorization-code flow with PKCE and a single-use state (10-minute expiry). A provider account links to an existing account only by a **verified** email, and the session token comes back in a URL fragment, so it never reaches a server log.
+- **Agents**: up to 4 per user. Each one gets an ed25519 keypair. The public key is its identity (the vault's `agent` field and the signer of every trade), and the secret is AES-256-GCM encrypted under `AGENT_MASTER_KEY`. Every event the agent records is signed by its key, and the API reports `verified` for each one.
+- **Vault** (`onchain/programs/agent_vault`): one PDA per (owner wallet, agent key). The owner deposits, sets the interval and cap, starts or pauses it, withdraws, and closes it. The agent can only call `trade`, and only while the vault is active, the interval has elapsed and the amount is at most the cap (hard ceiling: 1 USDC). Funds can never leave the vault except back to the owner.
+- **Run/pause and the interval live on-chain** (`configure`, signed in Phantom). The server mirrors that state when the app calls `POST /api/agents/:id/sync`.
+- **Scheduler**: claims due agents with `FOR UPDATE SKIP LOCKED` plus a lease, so several replicas can run safely. Each wake calls `decide()` in `server/src/scheduler.rs` (today: buy `min(cap, affordable)`). That's where strategy logic goes.
+- **Swaps**: on localnet/devnet, `trade` is a mock swap. SOL moves to the config PDA at an admin-set price (kept near the live SOL/USD price), and test USDC is minted into the vault. A mainnet route (a Jupiter CPI) is **not implemented**; the program rejects `trade` when `mock` is off.
+- **Fees**: the platform key pays transaction fees for agent trades and administers the program config.
+
+## Copy trading (paper)
+
+A second agent kind, `copy`, follows wallets with strong records. It runs with simulated money for now, so it builds evidence before real funds move.
+
+- **Wallets** (`wallets.rs`, `market.rs`): up to 15 months of each tracked wallet's swaps, from Helius (`HELIUS_API_KEY`) or plain mainnet RPC. Both sources reduce each transaction to balance changes and share one swap classifier. SOL legs are valued at that day's SOL price (Binance, CoinGecko as a fallback).
+- **Stats** (`analytics.rs`): 3-month, 6-month and 1-year PnL, return on capital, win rate, profit factor and worst drop, computed by the server, conservatively. **Full history** means the wallet is provably older than the period and every swap in it was read.
+- **Rules** (`copytrade.rs`): ranking, number of leaders, weighting (equal, by rank or custom), minimum leader trade, sizing (fixed, % of leader, % of budget), caps, sell policy (proportional or flatten), slippage, fees and compounding. Each leader gets its own budget.
+- **Strategies** (`strategy.rs`): sandboxed Rhai scripts from users, or Rust `Strategy` implementations from operators. See [docs/STRATEGIES.md](docs/STRATEGIES.md).
+- **Backtest** (`backtest.rs`): walk-forward. It ranks with data up to a past date, copies forward to today, and compares with holding SOL.
+- **Paper trading** (`paper.rs`): the poller finds leaders' new swaps, decides through the same code the backtest uses, fills at live Jupiter prices, and writes every decision (including skips) to a hash-chained ledger signed by the agent's key. See [docs/PROOF.md](docs/PROOF.md); `scripts/verify-ledger.mjs` checks an export offline.
+
+Not built yet: live mainnet copy execution (a Jupiter route in the vault program) and automatic discovery of new wallets. Users add wallets to track.
+
+## Run it locally
+
+Requires Rust, Docker (or OrbStack), the Solana CLI (`brew install solana`) and Node 24 for the frontend.
+
+```sh
+./scripts/build-program.sh        # Anchor build in the official Docker image
+./scripts/setup-keys.sh           # platform key + .env with a fresh AGENT_MASTER_KEY
+docker compose up -d db           # Postgres on :5433
+./scripts/localnet.sh             # validator on :8899 with the program preloaded (keep running)
+cargo run --manifest-path server/Cargo.toml   # API on :8080 (from this folder, so .env is read)
+```
+
+On first start the server airdrops the platform key, creates the program config and the test USDC mint, and runs migrations.
+
+To run the server in a container too: `docker compose --profile server up --build`.
+
+## Google and GitHub sign-in
+
+The buttons appear once a provider's client id and secret are set in `.env`:
+
+- **Google**: Google Cloud console → APIs & Services → Credentials → Create OAuth client ID (Web application). Authorized redirect URI: `http://localhost:8080/api/auth/google/callback`. Set `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`.
+- **GitHub**: github.com/settings/developers → New OAuth App. Authorization callback URL: `http://localhost:8080/api/auth/github/callback`. Set `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET`.
+
+In production, set `PUBLIC_API_URL` and `FRONTEND_URL` to the real origins and register the matching callback URLs. `node scripts/oauth-smoke.ts` in the frontend repo tests the whole flow against a local mock provider.
+
+## Devnet
+
+1. Fund the platform key with about 2.5 devnet SOL at <https://faucet.solana.com> (`solana-keygen pubkey onchain/keys/platform.json`).
+2. `./scripts/deploy-devnet.sh`: deploys the program and switches `.env` to devnet.
+3. Restart the server.
+
+In Phantom: Settings → Developer settings → Testnet mode → Solana Devnet.
+
+## API
+
+| Method | Path | |
+|---|---|---|
+| GET | `/api/config` | cluster, RPC URL, program id, test USDC mint, limits |
+| POST | `/api/auth/signup`, `/api/auth/login`, `/api/auth/logout` | bearer session tokens |
+| GET | `/api/auth/{google,github}/start`, `…/callback` | OAuth redirects, ending at `{FRONTEND_URL}/auth/callback` |
+| GET | `/api/me` | |
+| GET, POST | `/api/agents` | list; create (limit 4) |
+| GET, PATCH, DELETE | `/api/agents/:id` | delete is refused while a vault is open |
+| POST | `/api/agents/:id/sync` | `{ owner_wallet? }`; mirrors the on-chain vault |
+| GET | `/api/agents/:id/events` | latest 50, each with its agent signature and `verified` |
+| GET | `/api/leaderboard?window=&full=&rank=&min_trades=&min_win_rate=&q=&page=&per_page=` | ranked wallets, paginated |
+| POST | `/api/wallets` · GET `/api/wallets/:address?page=` · POST `…/sync` | track a wallet; stats + paginated swaps; re-read |
+| GET | `/api/copy/defaults` · POST `/api/copy/check-script` | presets, strategies; dry-run a script |
+| PUT | `/api/agents/:id/copy` | save copy rules (validated; locked while running) |
+| POST, GET | `/api/agents/:id/backtest` | run / latest walk-forward backtest |
+| GET, POST | `/api/agents/:id/paper`, `…/paper/start`, `…/paper/stop`, `…/paper/reset` | paper trading |
+| GET | `/api/agents/:id/ledger?page=`, `…/ledger/verify`, `…/ledger/export` | the signed ledger |
+
+## Moving to AWS
+
+The pieces map directly onto managed services:
+
+- **Server**: the `server/Dockerfile` image on ECS Fargate (or App Runner) behind an ALB. The scheduler is replica-safe.
+- **Postgres**: RDS or Aurora PostgreSQL. Migrations run on boot.
+- **Secrets**: `AGENT_MASTER_KEY` and the platform keypair in Secrets Manager. For production, move agent-key encryption to KMS envelope encryption. Better still, sign with KMS-held keys so the server never holds plaintext.
+- **RPC**: a paid Solana RPC provider instead of the public endpoints.
+- **Frontend**: the static build on S3 and CloudFront.
+
+## Layout
+
+```
+onchain/      Anchor workspace (programs/agent_vault), lockfile pinned for the SBF toolchain
+server/       axum API, scheduler, migrations, Dockerfile
+idl/          generated IDL
+scripts/      build-program, localnet, setup-keys, deploy-devnet, verify-ledger
+docs/         STRATEGIES.md (custom code), PROOF.md (how results can be checked)
+```

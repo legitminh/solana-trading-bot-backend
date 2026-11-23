@@ -1,0 +1,32 @@
+# Local stack: Postgres + the API server. The Solana validator runs on the host
+# (scripts/localnet.sh) or you point SOLANA_RPC_URL at devnet.
+services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: agent
+      POSTGRES_PASSWORD: agent
+      POSTGRES_DB: agent
+    ports: ["5433:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agent"]
+      interval: 2s
+      retries: 20
+
+  server:
+    build: ./server
+    profiles: ["server"]
+    env_file: .env
+    environment:
+      DATABASE_URL: postgres://agent:agent@db:5432/agent
+      PLATFORM_KEYPAIR: /keys/platform.json
+      SOLANA_RPC_URL: ${DOCKER_SOLANA_RPC_URL:-http://host.docker.internal:8899}
+    volumes: ["./onchain/keys:/keys:ro"]
+    ports: ["8080:8080"]
+    depends_on:
+      db: { condition: service_healthy }
+    extra_hosts: ["host.docker.internal:host-gateway"]
+
+volumes:
+  pgdata:

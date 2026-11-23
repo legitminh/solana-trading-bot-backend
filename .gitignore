@@ -1,0 +1,9 @@
+.env
+server/target
+onchain/target/*
+!onchain/target/deploy
+onchain/target/deploy/*
+!onchain/target/deploy/agent_vault.so
+onchain/keys
+onchain/.anchor
+.DS_Store
