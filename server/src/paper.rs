@@ -469,6 +469,11 @@ pub async fn reset(State(state): State<AppState>, AuthUser(user): AuthUser, Path
     if status == "running" {
         return Err(ApiError::Conflict("stop paper trading first".into()));
     }
+    // On a chain the vault holds the money; wiping the book would lose track of it.
+    let network: String = sqlx::query_scalar("SELECT network FROM agents WHERE id = $1").bind(id).fetch_one(&state.db).await?;
+    if network != "paper" {
+        return Err(ApiError::Conflict("only a paper record can be cleared; move the agent back to paper first".into()));
+    }
     let mut tx = state.db.begin().await?;
     for table in ["paper_positions", "paper_lanes", "paper_ledger", "paper_equity"] {
         sqlx::query(&format!("DELETE FROM {table} WHERE agent_id = $1")).bind(id).execute(&mut *tx).await?;
