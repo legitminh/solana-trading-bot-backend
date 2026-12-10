@@ -45,6 +45,9 @@ pub struct VaultView {
     last_trade_ts: i64,
     usdc: u64,
     spendable_lamports: u64,
+    /// The agent's own key, which pays its fees, and all gas it has taken from the vault.
+    agent_lamports: u64,
+    total_gas_lamports: u64,
 }
 
 #[derive(Serialize)]
@@ -140,11 +143,16 @@ pub async fn trades(State(state): State<AppState>, AuthUser(user): AuthUser, Pat
                         None => Holding { mint, amount, mirror: None },
                     })
                     .collect();
+                let agent_lamports = match agent.pubkey.parse::<Pubkey>() {
+                    Ok(k) => net.chain.rpc.get_balance(&k).await.unwrap_or(0),
+                    Err(_) => 0,
+                };
                 if let Some(v) = vault {
                     capability.cash_usd = v.usdc_balance as f64 / 1e6;
                     capability.vault = Some(VaultView {
                         address: v.address, owner: v.owner, active: v.active, interval_secs: v.interval_secs, max_usdc_per_trade: v.max_usdc_per_trade,
                         last_trade_ts: v.last_trade_ts, usdc: v.usdc_balance, spendable_lamports: v.spendable_lamports,
+                        agent_lamports, total_gas_lamports: v.total_gas_lamports,
                     });
                 }
             }

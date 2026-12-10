@@ -902,6 +902,85 @@
       ]
     },
     {
+      "name": "refill_gas",
+      "docs": [
+        "Called by the agent: moves `lamports` of the vault's SOL to the agent's own",
+        "key to pay its transaction fees, only while the key is nearly empty, and",
+        "at most `GAS_REFILL_MAX_LAMPORTS` once per `GAS_REFILL_EVERY_SECS`."
+      ],
+      "discriminator": [
+        188,
+        108,
+        172,
+        165,
+        237,
+        50,
+        226,
+        253
+      ],
+      "accounts": [
+        {
+          "name": "agent",
+          "writable": true,
+          "signer": true,
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "vault",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  118,
+                  97,
+                  117,
+                  108,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "vault.owner",
+                "account": "Vault"
+              },
+              {
+                "kind": "account",
+                "path": "agent"
+              }
+            ]
+          }
+        },
+        {
+          "name": "config",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  99,
+                  111,
+                  110,
+                  102,
+                  105,
+                  103
+                ]
+              }
+            ]
+          }
+        }
+      ],
+      "args": [
+        {
+          "name": "lamports",
+          "type": "u64"
+        }
+      ]
+    },
+    {
       "name": "set_paused",
       "docs": [
         "Admin stops (or resumes) every agent trade on this network. Owners can",
@@ -1084,6 +1163,9 @@
         {
           "name": "jupiter_program",
           "address": "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4"
+        },
+        {
+          "name": "sol_price"
         }
       ],
       "args": [
@@ -2044,6 +2126,19 @@
       ]
     },
     {
+      "name": "GasRefilled",
+      "discriminator": [
+        115,
+        147,
+        255,
+        178,
+        22,
+        102,
+        211,
+        193
+      ]
+    },
+    {
       "name": "PausedSet",
       "discriminator": [
         171,
@@ -2230,6 +2325,31 @@
       "code": 6018,
       "name": "AccountNotEmpty",
       "msg": "Token account still holds a balance"
+    },
+    {
+      "code": 6019,
+      "name": "OverGasCap",
+      "msg": "A gas refill is over the limit"
+    },
+    {
+      "code": 6020,
+      "name": "GasNotLow",
+      "msg": "The agent still has gas"
+    },
+    {
+      "code": 6021,
+      "name": "GasTooSoon",
+      "msg": "Gas was refilled less than an hour ago"
+    },
+    {
+      "code": 6022,
+      "name": "BadPriceAccount",
+      "msg": "Not a verified Pyth SOL/USD price account"
+    },
+    {
+      "code": 6023,
+      "name": "StalePrice",
+      "msg": "The Pyth price is too old"
     }
   ],
   "types": [
@@ -2310,6 +2430,30 @@
           {
             "name": "lamports",
             "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "GasRefilled",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "vault",
+            "type": "pubkey"
+          },
+          {
+            "name": "agent",
+            "type": "pubkey"
+          },
+          {
+            "name": "lamports",
+            "type": "u64"
+          },
+          {
+            "name": "ts",
+            "type": "i64"
           }
         ]
       }
@@ -2483,6 +2627,17 @@
             "docs": [
               "USDC spent on buys."
             ],
+            "type": "u64"
+          },
+          {
+            "name": "last_gas_ts",
+            "docs": [
+              "The last gas refill to the agent's key, and all gas it took."
+            ],
+            "type": "i64"
+          },
+          {
+            "name": "total_gas_lamports",
             "type": "u64"
           },
           {

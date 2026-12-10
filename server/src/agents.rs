@@ -1,6 +1,6 @@
 use crate::auth::AuthUser;
 use crate::chain::VaultState;
-use crate::crypto::{event_message, new_agent_key};
+use crate::crypto::{event_message, new_agent_key, open_agent_key};
 use crate::error::{ApiError, ApiResult};
 use crate::networks::Network;
 use crate::AppState;
@@ -201,6 +201,14 @@ pub async fn sync(State(state): State<AppState>, AuthUser(user): AuthUser, Path(
     let address = net.chain.vault_pda(&owner, &agent_key);
     let vault = net.chain.vault(&address).await.map_err(ApiError::Internal)?;
 
+    // The vault was closed: what is left of the agent's gas goes back to its owner too.
+    if vault.is_none() && agent.vault_address.is_some() {
+        let keys: (Vec<u8>, Vec<u8>) = sqlx::query_as("SELECT secret_enc, secret_nonce FROM agents WHERE id = $1").bind(id).fetch_one(&state.db).await?;
+        match open_agent_key(&state.cfg.agent_master_key, &keys.0, &keys.1) {
+            Ok(key) => if let Err(e) = net.chain.sweep_gas(&key, &owner).await { tracing::warn!(agent = %id, "returning gas: {e:#}"); },
+            Err(e) => tracing::warn!(agent = %id, "agent key: {e:#}"),
+        }
+    }
     let updated: AgentRow = match &vault {
         None => sqlx::query_as(&format!(
             "UPDATE agents SET owner_wallet = NULL, vault_address = NULL, status = 'idle', next_run_at = NULL

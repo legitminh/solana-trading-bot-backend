@@ -16,6 +16,11 @@
 //!   signer, then checks that only the named source and destination changed, by
 //!   no more than the agent asked for.
 //! - The admin can pause all agent trading on a network (`set_paused`).
+//! - Gas: the agent pays its own transaction fees. `refill_gas` tops its key up
+//!   from the vault's SOL, a little at a time (see `GAS_*`), so the owner's
+//!   deposit pays for trading instead of the platform.
+//! - On mainnet the SOL price that caps SOL→USDC conversions comes from Pyth's
+//!   SOL/USD price account, not the admin.
 
 use anchor_lang::prelude::*;
 use anchor_lang::solana_program::instruction::{AccountMeta, Instruction};
@@ -36,6 +41,23 @@ pub const VAULT_SEED: &[u8] = b"vault";
 pub const JUPITER_PROGRAM_ID: Pubkey = pubkey!("JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4");
 pub const NATIVE_MINT: Pubkey = pubkey!("So11111111111111111111111111111111111111112");
 const TOKEN_2022_PROGRAM_ID: Pubkey = pubkey!("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
+
+/// Pyth's Solana receiver program, which owns verified price accounts.
+pub const PYTH_RECEIVER_ID: Pubkey = pubkey!("rec5EKMGg6MxZYaMdyBfgwp4d5rB9T1VQH5pJv5LtFJ");
+/// Pyth's SOL/USD price feed id.
+pub const SOL_USD_FEED_ID: [u8; 32] = [
+    0xef, 0x0d, 0x8b, 0x6f, 0xda, 0x2c, 0xeb, 0xa4, 0x1d, 0xa1, 0x5d, 0x40, 0x95, 0xd1, 0xda, 0x39,
+    0x2a, 0x0d, 0x2f, 0x8e, 0xd0, 0xc6, 0xc7, 0xbc, 0x0f, 0x4c, 0xfa, 0xc8, 0xc2, 0x80, 0xb5, 0x6d,
+];
+/// A Pyth price older than this is refused.
+pub const PRICE_MAX_AGE_SECS: i64 = 600;
+
+/// The agent may refill only while its key holds less than this (0.005 SOL)...
+pub const GAS_LOW_LAMPORTS: u64 = 5_000_000;
+/// ...by at most this much (0.02 SOL)...
+pub const GAS_REFILL_MAX_LAMPORTS: u64 = 20_000_000;
+/// ...and at most once in this many seconds: a stolen agent key could take 0.48 SOL a day.
+pub const GAS_REFILL_EVERY_SECS: i64 = 3_600;
 
 /// Shortest interval an owner may set between capped agent trades.
 pub const MIN_INTERVAL_SECS: u64 = 10;
@@ -106,6 +128,8 @@ pub mod agent_vault {
         vault.total_usdc_bought = 0;
         vault.trades = 0;
         vault.total_usdc_spent = 0;
+        vault.last_gas_ts = 0;
+        vault.total_gas_lamports = 0;
         vault.bump = ctx.bumps.vault;
         emit!(VaultCreated { vault: vault.key(), owner: vault.owner, agent: vault.agent });
         Ok(())
@@ -272,6 +296,30 @@ pub mod agent_vault {
         Ok(())
     }
 
+    /// Called by the agent: moves `lamports` of the vault's SOL to the agent's own
+    /// key to pay its transaction fees, only while the key is nearly empty, and
+    /// at most `GAS_REFILL_MAX_LAMPORTS` once per `GAS_REFILL_EVERY_SECS`.
+    pub fn refill_gas(ctx: Context<RefillGas>, lamports: u64) -> Result<()> {
+        require!(!ctx.accounts.config.paused, VaultError::TradingPaused);
+        require!(ctx.accounts.vault.active, VaultError::VaultInactive);
+        require!(lamports > 0, VaultError::ZeroAmount);
+        require!(lamports <= GAS_REFILL_MAX_LAMPORTS, VaultError::OverGasCap);
+        require!(ctx.accounts.agent.lamports() < GAS_LOW_LAMPORTS, VaultError::GasNotLow);
+        let now = Clock::get()?.unix_timestamp;
+        let last = ctx.accounts.vault.last_gas_ts;
+        require!(last == 0 || now.saturating_sub(last) >= GAS_REFILL_EVERY_SECS, VaultError::GasTooSoon);
+        let vault_info = ctx.accounts.vault.to_account_info();
+        let rent_floor = Rent::get()?.minimum_balance(vault_info.data_len());
+        require!(lamports <= vault_info.lamports().saturating_sub(rent_floor), VaultError::InsufficientFunds);
+        **vault_info.try_borrow_mut_lamports()? -= lamports;
+        **ctx.accounts.agent.to_account_info().try_borrow_mut_lamports()? += lamports;
+        let vault = &mut ctx.accounts.vault;
+        vault.last_gas_ts = now;
+        vault.total_gas_lamports = vault.total_gas_lamports.checked_add(lamports).ok_or(VaultError::MathOverflow)?;
+        emit!(GasRefilled { vault: vault.key(), agent: vault.agent, lamports, ts: now });
+        Ok(())
+    }
+
     /// Called by the agent: moves vault SOL into the vault's own wrapped-SOL
     /// account, so Jupiter can convert it to USDC. The SOL stays in the vault.
     pub fn wrap_sol(ctx: Context<WrapSol>, lamports: u64) -> Result<()> {
@@ -317,7 +365,8 @@ pub mod agent_vault {
         let spend_usdc = if in_mint == config.usdc_mint {
             Some(amount_in)
         } else if in_mint == NATIVE_MINT {
-            Some(u64::try_from((amount_in as u128) * (config.price_usdc_per_sol as u128) / LAMPORTS_PER_SOL).map_err(|_| VaultError::MathOverflow)?)
+            let price = pyth_sol_price(&ctx.accounts.sol_price, now)?;
+            Some(u64::try_from((amount_in as u128) * (price as u128) / LAMPORTS_PER_SOL).map_err(|_| VaultError::MathOverflow)?)
         } else {
             None
         };
@@ -480,6 +529,38 @@ fn check_capped_trade(vault: &Vault, usdc: u64, now: i64) -> Result<()> {
     Ok(())
 }
 
+/// The SOL/USD price in USDC base units per SOL, from a Pyth price account
+/// (`PriceUpdateV2`): owned by Pyth's receiver, fully verified, for the SOL/USD
+/// feed, and published within `PRICE_MAX_AGE_SECS` of `now`.
+pub fn pyth_sol_price(acc: &AccountInfo, now: i64) -> Result<u64> {
+    require_keys_eq!(*acc.owner, PYTH_RECEIVER_ID, VaultError::BadPriceAccount);
+    let data = acc.try_borrow_data()?;
+    let discriminator = &anchor_lang::solana_program::hash::hash(b"account:PriceUpdateV2").to_bytes()[..8];
+    require!(data.len() >= 8 + 32 + 1 && &data[..8] == discriminator, VaultError::BadPriceAccount);
+    // write_authority (32), then the verification level: Full is [1]; Partial is [0, signatures].
+    let mut at = 8 + 32;
+    require!(data[at] == 1, VaultError::BadPriceAccount);
+    at += 1;
+    require!(data.len() >= at + 32 + 8 + 8 + 4 + 8, VaultError::BadPriceAccount);
+    require!(data[at..at + 32] == SOL_USD_FEED_ID, VaultError::BadPriceAccount);
+    at += 32;
+    let read = |from: usize, len: usize| -> [u8; 8] { let mut b = [0u8; 8]; b[..len].copy_from_slice(&data[from..from + len]); b };
+    let price = i64::from_le_bytes(read(at, 8));
+    let exponent = i32::from_le_bytes(read(at + 16, 4)[..4].try_into().unwrap());
+    let published = i64::from_le_bytes(read(at + 20, 8));
+    require!(now.saturating_sub(published) <= PRICE_MAX_AGE_SECS, VaultError::StalePrice);
+    require!(price > 0, VaultError::InvalidPrice);
+    // USDC has 6 decimals: units = price × 10^(exponent + 6).
+    let shift = exponent + USDC_DECIMALS as i32;
+    let units = if shift >= 0 {
+        (price as u128).checked_mul(10u128.pow(shift as u32)).ok_or(VaultError::MathOverflow)?
+    } else {
+        (price as u128) / 10u128.pow((-shift) as u32)
+    };
+    require!(units > 0, VaultError::InvalidPrice);
+    u64::try_from(units).map_err(|_| error!(VaultError::MathOverflow))
+}
+
 /// Whether `acc` is an SPL or Token-2022 token account whose owner is the vault.
 fn vault_token_account(acc: &AccountInfo, vault: &Pubkey) -> bool {
     if *acc.owner != token::ID && *acc.owner != TOKEN_2022_PROGRAM_ID {
@@ -519,6 +600,9 @@ pub struct Vault {
     pub trades: u64,
     /// USDC spent on buys.
     pub total_usdc_spent: u64,
+    /// The last gas refill to the agent's key, and all gas it took.
+    pub last_gas_ts: i64,
+    pub total_gas_lamports: u64,
     pub bump: u8,
 }
 
@@ -681,6 +765,18 @@ pub struct SwapJupiter<'info> {
     /// CHECK: only Jupiter v6 may route the swap.
     #[account(address = JUPITER_PROGRAM_ID)]
     pub jupiter_program: UncheckedAccount<'info>,
+    /// CHECK: Pyth's SOL/USD price, read (and verified in `pyth_sol_price`) only when SOL is sold.
+    pub sol_price: UncheckedAccount<'info>,
+}
+
+#[derive(Accounts)]
+pub struct RefillGas<'info> {
+    #[account(mut)]
+    pub agent: Signer<'info>,
+    #[account(mut, seeds = [VAULT_SEED, vault.owner.as_ref(), agent.key().as_ref()], bump = vault.bump, has_one = agent)]
+    pub vault: Account<'info, Vault>,
+    #[account(seeds = [CONFIG_SEED], bump = config.bump)]
+    pub config: Account<'info, Config>,
 }
 
 #[derive(Accounts)]
@@ -740,6 +836,8 @@ pub struct TokenWithdrawn { pub vault: Pubkey, pub mint: Pubkey, pub amount: u64
 #[event]
 pub struct PausedSet { pub paused: bool }
 #[event]
+pub struct GasRefilled { pub vault: Pubkey, pub agent: Pubkey, pub lamports: u64, pub ts: i64 }
+#[event]
 pub struct TestUsdcBought { pub vault: Pubkey, pub lamports: u64, pub usdc_amount: u64 }
 #[event]
 pub struct VaultClosed { pub vault: Pubkey, pub usdc_returned: u64 }
@@ -784,4 +882,14 @@ pub enum VaultError {
     SwapUnderdelivered,
     #[msg("Token account still holds a balance")]
     AccountNotEmpty,
+    #[msg("A gas refill is over the limit")]
+    OverGasCap,
+    #[msg("The agent still has gas")]
+    GasNotLow,
+    #[msg("Gas was refilled less than an hour ago")]
+    GasTooSoon,
+    #[msg("Not a verified Pyth SOL/USD price account")]
+    BadPriceAccount,
+    #[msg("The Pyth price is too old")]
+    StalePrice,
 }

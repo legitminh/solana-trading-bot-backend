@@ -17,6 +17,17 @@ pub fn token_program() -> Pubkey { Pubkey::from_str("TokenkegQfeZyiNwAJbNbGKPFXC
 pub fn ata_program() -> Pubkey { Pubkey::from_str("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL").unwrap() }
 pub fn jupiter_program() -> Pubkey { Pubkey::from_str("JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4").unwrap() }
 pub fn native_mint() -> Pubkey { Pubkey::from_str("So11111111111111111111111111111111111111112").unwrap() }
+/// Pyth's sponsored SOL/USD price account (the same address on mainnet and devnet).
+pub fn pyth_sol_usd() -> Pubkey { Pubkey::from_str("7UVimffxr9ow1uXYxsr4LHAcV58mLzhmwaeKvJ1pjLiE").unwrap() }
+fn pyth_receiver() -> Pubkey { Pubkey::from_str("rec5EKMGg6MxZYaMdyBfgwp4d5rB9T1VQH5pJv5LtFJ").unwrap() }
+const SOL_USD_FEED_ID: &str = "ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d";
+
+/// Gas rules, as the vault program enforces them: refill only below
+/// GAS_LOW_LAMPORTS, at most GAS_REFILL_MAX_LAMPORTS, once per GAS_REFILL_EVERY_SECS.
+pub const GAS_LOW_LAMPORTS: u64 = 5_000_000;
+pub const GAS_REFILL_MAX_LAMPORTS: u64 = 20_000_000;
+pub const GAS_REFILL_EVERY_SECS: i64 = 3_600;
+
 /// Circle's USDC on mainnet: the cash of every mainnet vault.
 pub fn mainnet_usdc() -> Pubkey { Pubkey::from_str("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v").unwrap() }
 
@@ -39,6 +50,9 @@ pub struct VaultState {
     pub trades: u64,
     /// USDC spent on buys (vault v2).
     pub total_usdc_spent: u64,
+    /// The last gas refill to the agent's key, and all gas it took.
+    pub last_gas_ts: i64,
+    pub total_gas_lamports: u64,
     /// Total lamports held, including the rent-exempt reserve.
     pub lamports: u64,
     /// Lamports the agent may still spend.
@@ -118,6 +132,8 @@ impl Chain {
         let total_usdc_bought = r.u64()?;
         let trades = r.u64()?;
         let total_usdc_spent = r.u64().unwrap_or(0);
+        let last_gas_ts = r.i64().unwrap_or(0);
+        let total_gas_lamports = r.u64().unwrap_or(0);
         let rent = self.rpc.get_minimum_balance_for_rent_exemption(acc.data.len()).await?;
         let usdc_balance = match self.program_config().await? {
             Some(cfg) => self
@@ -141,6 +157,8 @@ impl Chain {
             total_usdc_bought,
             trades,
             total_usdc_spent,
+            last_gas_ts,
+            total_gas_lamports,
             lamports: acc.lamports,
             spendable_lamports: acc.lamports.saturating_sub(rent),
             usdc_balance,
@@ -306,7 +324,8 @@ impl Chain {
             ],
             data,
         };
-        self.send(&[ix], admin, &[agent]).await
+        // The agent pays the fee from its gas; the admin co-signs the price and pays mirror-token rent.
+        self.send(&[ix], agent, &[admin]).await
     }
 
     /// Moves vault SOL into the vault's own wrapped-SOL account (the payer funds
@@ -349,14 +368,15 @@ impl Chain {
             AccountMeta::new(*source, false),
             AccountMeta::new(*destination, false),
             AccountMeta::new_readonly(jupiter_program(), false),
+            AccountMeta::new_readonly(pyth_sol_usd(), false),
         ];
         // The route's own signer flags are dropped: only the vault signs, inside the program.
         accounts.extend(route.iter().map(|m| AccountMeta { pubkey: m.pubkey, is_signer: false, is_writable: m.is_writable }));
         Instruction { program_id: self.program_id, accounts, data }
     }
 
-    /// Agent-signed buy of `usdc_amount` USDC base units; the platform key pays the fee.
-    pub async fn trade(&self, fee_payer: &Keypair, agent: &Keypair, vault: &Pubkey, usdc_mint: &Pubkey, usdc_amount: u64) -> Result<Signature> {
+    /// Agent-signed buy of `usdc_amount` mock USDC with vault SOL; the agent pays the fee from its gas.
+    pub async fn trade(&self, agent: &Keypair, vault: &Pubkey, usdc_mint: &Pubkey, usdc_amount: u64) -> Result<Signature> {
         let mut data = discriminator("global", "trade").to_vec();
         data.extend_from_slice(&usdc_amount.to_le_bytes());
         let ix = Instruction {
@@ -371,8 +391,74 @@ impl Chain {
             ],
             data,
         };
-        self.send(&[ix], fee_payer, &[agent]).await
+        self.send(&[ix], agent, &[]).await
     }
+
+    /// Moves `lamports` of the vault's SOL to the agent's key for transaction fees.
+    pub fn refill_gas_ix(&self, agent: &Pubkey, vault: &Pubkey, lamports: u64) -> Instruction {
+        let mut data = discriminator("global", "refill_gas").to_vec();
+        data.extend_from_slice(&lamports.to_le_bytes());
+        Instruction {
+            program_id: self.program_id,
+            accounts: vec![AccountMeta::new(*agent, true), AccountMeta::new(*vault, false), AccountMeta::new_readonly(self.config_pda(), false)],
+            data,
+        }
+    }
+
+    /// Tops the agent's key up from the vault when it is low and the vault allows
+    /// it; returns the refill's transaction, if one was sent. The agent pays the fee.
+    pub async fn ensure_gas(&self, agent: &Keypair, vault: &VaultState) -> Result<Option<Signature>> {
+        let have = self.rpc.get_balance(&agent.pubkey()).await?;
+        let now = chrono::Utc::now().timestamp();
+        let can = have < GAS_LOW_LAMPORTS && vault.active
+            && (vault.last_gas_ts == 0 || now - vault.last_gas_ts >= GAS_REFILL_EVERY_SECS);
+        let amount = GAS_REFILL_MAX_LAMPORTS.min(vault.spendable_lamports);
+        if !can || amount < 100_000 {
+            if have < 10_000 {
+                bail!("out of gas: the agent's key has {have} lamports; deposit SOL into the vault for gas");
+            }
+            return Ok(None);
+        }
+        let vault_key: Pubkey = vault.address.parse()?;
+        Ok(Some(self.send(&[self.refill_gas_ix(&agent.pubkey(), &vault_key, amount)], agent, &[]).await?))
+    }
+
+    /// Returns what is left in the agent's key to `owner`, keeping the fee (after a vault closes).
+    pub async fn sweep_gas(&self, agent: &Keypair, owner: &Pubkey) -> Result<Option<Signature>> {
+        let have = self.rpc.get_balance(&agent.pubkey()).await?;
+        let fee = 5_000;
+        if have <= fee * 2 {
+            return Ok(None);
+        }
+        let ix = solana_sdk::system_instruction::transfer(&agent.pubkey(), owner, have - fee);
+        Ok(Some(self.send(&[ix], agent, &[]).await?))
+    }
+
+    /// The SOL/USD price in USDC base units, from Pyth's price account on this network.
+    pub async fn pyth_sol_price(&self) -> Result<u64> {
+        let acc = self.rpc.get_account(&pyth_sol_usd()).await?;
+        parse_pyth_sol_price(&acc.owner, &acc.data, chrono::Utc::now().timestamp())
+    }
+}
+
+/// Reads a Pyth `PriceUpdateV2` SOL/USD account the way the vault program does:
+/// Pyth's receiver owns it, it is fully verified, and at most ten minutes old.
+pub fn parse_pyth_sol_price(owner: &Pubkey, data: &[u8], now: i64) -> Result<u64> {
+    if *owner != pyth_receiver() || data.len() < 8 + 32 + 1 || data[..8] != discriminator("account", "PriceUpdateV2") || data[40] != 1 {
+        bail!("not a verified Pyth price account");
+    }
+    let at = 41;
+    if data.len() < at + 32 + 28 || hex::encode(&data[at..at + 32]) != SOL_USD_FEED_ID {
+        bail!("not the SOL/USD feed");
+    }
+    let price = i64::from_le_bytes(data[at + 32..at + 40].try_into()?);
+    let exponent = i32::from_le_bytes(data[at + 48..at + 52].try_into()?);
+    let published = i64::from_le_bytes(data[at + 52..at + 60].try_into()?);
+    if now - published > 600 || price <= 0 {
+        bail!("the Pyth SOL price is stale or invalid");
+    }
+    let shift = exponent + 6;
+    Ok(if shift >= 0 { price as u64 * 10u64.pow(shift as u32) } else { price as u64 / 10u64.pow((-shift) as u32) })
 }
 
 /// Pulls the Anchor error message out of simulation logs when there is one.
@@ -388,6 +474,30 @@ fn describe_rpc_error(e: &solana_client::client_error::ClientError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn price_account(full: bool, feed: &str, price: i64, expo: i32, published: i64) -> Vec<u8> {
+        let mut d = discriminator("account", "PriceUpdateV2").to_vec();
+        d.extend_from_slice(&[7; 32]);
+        if full { d.push(1) } else { d.extend_from_slice(&[0, 3]) }
+        d.extend_from_slice(&hex::decode(feed).unwrap());
+        d.extend_from_slice(&price.to_le_bytes());
+        d.extend_from_slice(&1u64.to_le_bytes());
+        d.extend_from_slice(&expo.to_le_bytes());
+        d.extend_from_slice(&published.to_le_bytes());
+        d.extend_from_slice(&[0; 32]);
+        d
+    }
+
+    #[test]
+    fn reads_only_fresh_verified_pyth_sol_prices() {
+        let now = 1_765_000_000;
+        let ok = price_account(true, SOL_USD_FEED_ID, 59_35194371, -8, now - 48);
+        assert_eq!(parse_pyth_sol_price(&pyth_receiver(), &ok, now).unwrap(), 59_351_943); // $59.351943 in USDC units
+        assert!(parse_pyth_sol_price(&Pubkey::new_unique(), &ok, now).is_err());
+        assert!(parse_pyth_sol_price(&pyth_receiver(), &price_account(false, SOL_USD_FEED_ID, 1, -8, now), now).is_err());
+        assert!(parse_pyth_sol_price(&pyth_receiver(), &price_account(true, &"00".repeat(32), 1, -8, now), now).is_err());
+        assert!(parse_pyth_sol_price(&pyth_receiver(), &price_account(true, SOL_USD_FEED_ID, 1, -8, now - 601), now).is_err());
+    }
 
     /// Runs the backend's instruction builders against a real validator with the
     /// vault program loaded (opt-in: `VAULT_TEST_RPC=http://127.0.0.1:8899 cargo test -- --ignored`).
@@ -433,8 +543,10 @@ mod tests {
         let activate = ix("configure", &on, vec![AccountMeta::new(owner.pubkey(), true), AccountMeta::new(vault, false)]);
         chain.send(&[create, deposit, activate], &owner, &[]).await.unwrap();
 
+        // The agent pays its own fees: give it a little gas, as the owner's setup does.
+        chain.send(&[solana_sdk::system_instruction::transfer(&owner.pubkey(), &agent.pubkey(), 3_000_000)], &owner, &[]).await.unwrap();
         // SOL → mock USDC, then a mock buy and sell of a mainnet token's mirror.
-        chain.trade(&admin, &agent, &vault, &cfg.usdc_mint, 1_000_000).await.unwrap();
+        chain.trade(&agent, &vault, &cfg.usdc_mint, 1_000_000).await.unwrap();
         let bonk = Pubkey::new_unique();
         chain.swap_mock(&admin, &agent, &vault, &cfg.usdc_mint, true, &bonk, 5, 400_000, 123_456).await.unwrap_err(); // too soon: 10 s interval
         tokio::time::sleep(std::time::Duration::from_secs(11)).await;
@@ -450,7 +562,7 @@ mod tests {
         chain.set_paused(&admin, true).await.unwrap();
         assert!(chain.program_config().await.unwrap().unwrap().paused);
         tokio::time::sleep(std::time::Duration::from_secs(11)).await;
-        let err = chain.trade(&admin, &agent, &vault, &cfg.usdc_mint, 1_000_000).await.unwrap_err().to_string();
+        let err = chain.trade(&agent, &vault, &cfg.usdc_mint, 1_000_000).await.unwrap_err().to_string();
         assert!(err.contains("paused"), "{err}");
         chain.set_paused(&admin, false).await.unwrap();
     }

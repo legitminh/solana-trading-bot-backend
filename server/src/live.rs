@@ -80,6 +80,10 @@ pub async fn execute(state: &AppState, net: &Net, agent: &Keypair, vault_addr: &
     if !vault.active {
         return skip("the vault is paused from the wallet");
     }
+    // The agent pays its own fees: top its key up from the vault's SOL when low.
+    if let Err(e) = net.chain.ensure_gas(agent, &vault).await {
+        return Ok(Outcome::Skipped(format!("{e:#}")));
+    }
     let mint: Pubkey = order.mint.parse().map_err(|_| anyhow!("bad mint {}", order.mint))?;
     let info = market::mint_info(&state.http, state.history.rpc_url(), order.mint).await?;
     let fee_rate = cfg.fee_bps as f64 / 10_000.0;
@@ -164,11 +168,12 @@ async fn jupiter_swap(state: &AppState, net: &Net, agent: &Keypair, vault: &Pubk
     }
     let mut ixs = vec![ComputeBudgetInstruction::set_compute_unit_limit(COMPUTE_UNITS)];
     if let Some(program) = new_destination_program {
-        ixs.push(Chain::create_ata_idempotent(&net.platform.pubkey(), vault, &output, &program));
+        // The agent pays the new token account's rent from its gas.
+        ixs.push(Chain::create_ata_idempotent(&agent.pubkey(), vault, &output, &program));
     }
     let before = (net.chain.token_balance(&source).await?, net.chain.token_balance(&destination).await?);
     ixs.push(net.chain.swap_jupiter_ix(&agent.pubkey(), vault, &source, &destination, amount_in, route.min_out, &route.accounts, &route.data));
-    let sig = net.chain.send_v0(&ixs, &net.platform, &[agent], &route.lookup_tables).await?;
+    let sig = net.chain.send_v0(&ixs, agent, &[], &route.lookup_tables).await?;
     let after = (net.chain.token_balance(&source).await?, net.chain.token_balance(&destination).await?);
     let got = after.1.saturating_sub(before.1);
     tracing::info!(%sig, quoted = route.out_amount, min = route.min_out, got, "jupiter swap");
@@ -176,7 +181,7 @@ async fn jupiter_swap(state: &AppState, net: &Net, agent: &Keypair, vault: &Pubk
 }
 
 /// Mainnet timed buys: converts vault SOL worth `usdc_units` into USDC through
-/// Jupiter (the program caps it at the config's SOL price). Returns the
+/// Jupiter (the program caps it at Pyth's SOL price). The agent pays the fees. Returns the
 /// transaction, lamports spent and USDC received.
 pub async fn convert_sol(state: &AppState, net: &Net, agent: &Keypair, vault: &Pubkey, usdc_mint: &Pubkey, price_usdc_per_sol: u64, usdc_units: u64) -> Result<(String, u64, u64)> {
     let lamports = (usdc_units as u128 * 1_000_000_000 / price_usdc_per_sol.max(1) as u128) as u64;
@@ -185,11 +190,11 @@ pub async fn convert_sol(state: &AppState, net: &Net, agent: &Keypair, vault: &P
     let route = jupiter::route(&state.http, &chain::native_mint(), usdc_mint, lamports, 100, vault).await?;
     let ixs = vec![
         ComputeBudgetInstruction::set_compute_unit_limit(COMPUTE_UNITS),
-        net.chain.wrap_sol_ix(&net.platform.pubkey(), &agent.pubkey(), vault, lamports),
+        net.chain.wrap_sol_ix(&agent.pubkey(), &agent.pubkey(), vault, lamports),
         net.chain.swap_jupiter_ix(&agent.pubkey(), vault, &wsol, &usdc, lamports, route.min_out, &route.accounts, &route.data),
     ];
     let before = net.chain.token_balance(&usdc).await?;
-    let sig = net.chain.send_v0(&ixs, &net.platform, &[agent], &route.lookup_tables).await?;
+    let sig = net.chain.send_v0(&ixs, agent, &[], &route.lookup_tables).await?;
     let got = net.chain.token_balance(&usdc).await?.saturating_sub(before);
     Ok((sig.to_string(), lamports, got))
 }

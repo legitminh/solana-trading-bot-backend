@@ -82,8 +82,8 @@ async fn main() -> anyhow::Result<()> {
     wallets::spawn_workers(state.clone());
     paper::spawn_snapshots(state.clone());
     discovery::spawn(state.clone());
-    // Test networks price mock swaps with it; mainnet caps SOL→USDC conversions with it.
-    for net in state.nets.iter() {
+    // Test networks price mock swaps with the admin price; mainnet reads Pyth instead.
+    for net in state.nets.iter().filter(|n| !n.network.real_money()) {
         scheduler::spawn_price_feed(net.clone());
     }
 

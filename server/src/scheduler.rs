@@ -95,9 +95,13 @@ async fn wake(state: &AppState, agent: DueAgent) -> Result<()> {
     if !vault.active {
         return stop(state, &agent.id, &keypair, "paused from the wallet").await;
     }
-    let Some(cfg) = net.chain.program_config().await? else {
+    let Some(mut cfg) = net.chain.program_config().await? else {
         anyhow::bail!("program config is missing");
     };
+    // Mainnet prices SOL with Pyth (the program caps conversions with the same account).
+    if !cfg.mock {
+        cfg.price_usdc_per_sol = net.chain.pyth_sol_price().await?;
+    }
     let now = Utc::now().timestamp();
     let cap = vault.max_usdc_per_trade.min(agent.max_usdc_per_trade as u64);
     let decision = if vault.last_trade_ts != 0 && vault.last_trade_ts + (vault.interval_secs as i64) > now {
@@ -110,10 +114,14 @@ async fn wake(state: &AppState, agent: DueAgent) -> Result<()> {
         Decision::Stop(reason) => stop(state, &agent.id, &keypair, &reason).await,
         Decision::Wait(at) => reschedule(state, &agent.id, at).await,
         Decision::Buy(usdc) => {
+            // The agent pays its own fees from the vault's SOL.
+            if let Err(e) = net.chain.ensure_gas(&keypair, &vault).await {
+                return stop(state, &agent.id, &keypair, &format!("{e:#}")).await;
+            }
             let lamports = ((usdc as u128 * 1_000_000_000 + cfg.price_usdc_per_sol as u128 - 1) / cfg.price_usdc_per_sol as u128) as i64;
             // Test networks mint mock USDC at the config price; mainnet converts through Jupiter.
             let result = if cfg.mock {
-                net.chain.trade(&net.platform, &keypair, &vault_addr, &cfg.usdc_mint, usdc).await.map(|sig| (sig.to_string(), lamports, usdc))
+                net.chain.trade(&keypair, &vault_addr, &cfg.usdc_mint, usdc).await.map(|sig| (sig.to_string(), lamports, usdc))
             } else {
                 crate::live::convert_sol(state, net, &keypair, &vault_addr, &cfg.usdc_mint, cfg.price_usdc_per_sol, usdc).await
                     .map(|(sig, spent, got)| (sig, spent as i64, got))
@@ -177,8 +185,8 @@ fn fmt_units(amount: u64, decimals: u32) -> String {
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
-/// Keeps a network's SOL price near the real SOL/USD price: mock swaps trade at
-/// it, and on mainnet it caps how much SOL one conversion to USDC may use.
+/// Keeps a test network's SOL price near the real SOL/USD price for mock swaps.
+/// (Mainnet reads Pyth's SOL/USD account instead.)
 pub fn spawn_price_feed(net: std::sync::Arc<Net>) {
     tokio::spawn(async move {
         let http = reqwest::Client::new();

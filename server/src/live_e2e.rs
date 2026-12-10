@@ -108,6 +108,9 @@ async fn run(state: &AppState, net: &networks::Net, user: Uuid, usdc_mint: &Pubk
             AccountMeta::new(*usdc_mint, false), AccountMeta::new(vault_usdc, false),
             AccountMeta::new_readonly(token_program(), false), AccountMeta::new_readonly(SYSTEM_PROGRAM, false),
         ]),
+        // Gas, as the app's setup adds it: SOL in the vault for refills, and a little to the agent to start.
+        ix("deposit", 50_000_000u64.to_le_bytes().to_vec(), vec![AccountMeta::new(o, true), AccountMeta::new(vault, false), AccountMeta::new_readonly(SYSTEM_PROGRAM, false)]),
+        solana_sdk::system_instruction::transfer(&o, &agent_key, 3_000_000),
         ix("configure", [limits, vec![1]].concat(), vec![AccountMeta::new(o, true), AccountMeta::new(vault, false)]),
     ], &owner, &[]).await?;
     let cash = net.chain.token_balance(&vault_usdc).await?;
@@ -139,6 +142,11 @@ async fn run(state: &AppState, net: &networks::Net, user: Uuid, usdc_mint: &Pubk
     assert_eq!(cap["holdings"][0]["mint"], BONK, "{cap}");
     assert!(cap["holdings"][0]["mirror"].is_string());
     assert_eq!(v["trades"]["total"], 1);
+
+    // The agent paid that trade's fee itself, after refilling its gas from the vault.
+    let after_buy = net.chain.vault(&vault).await?.unwrap();
+    assert_eq!(after_buy.total_gas_lamports, 20_000_000, "one refill from the vault");
+    assert!(net.chain.rpc.get_balance(&agent_key).await? > 20_000_000);
 
     // The leader sells everything: so does the agent, back to USDC.
     paper::on_leader_trades(state, &leader, &[leader_trade(Side::Sell, 600.0, 20_000_000.0)]).await;

@@ -18,7 +18,9 @@ Phantom wallet ──signs──▶ agent_vault program (on-chain)  ◀──sig
 - **Run/pause and the interval live on-chain** (`configure`, signed in Phantom). The server mirrors that state when the app calls `POST /api/agents/:id/sync`.
 - **Scheduler**: claims due agents with `FOR UPDATE SKIP LOCKED` plus a lease, so several replicas can run safely. Each wake calls `decide()` in `server/src/scheduler.rs` (today: buy `min(cap, affordable)`). That's where strategy logic goes.
 - **Swaps**: on localnet/devnet the config is a mock config. `trade` moves SOL to the config PDA at an admin-set price (kept near the live SOL/USD price) and mints test USDC into the vault. `swap_mock` buys and sells a "mirror" token of any mainnet mint: the platform key co-signs the amount it priced from mainnet, and mock tokens are minted and burned. On mainnet the config is live: `wrap_sol` moves vault SOL into the vault's wrapped-SOL account and `swap_jupiter` routes a swap through Jupiter v6 with the vault signing. The program then checks that only the named source and destination changed, that the source dropped by at most `amount_in`, the destination rose by at least `min_out`, and no other vault account was in the route.
-- **Fees**: the platform key pays transaction fees for agent trades and administers the program config.
+- **Gas**: each agent pays its own transaction fees from its owner's deposit. Its key refills from the vault's SOL with `refill_gas`: only below 0.005 SOL, at most 0.02 SOL, once an hour (a stolen agent key could take at most 0.48 SOL a day, as gas). Setup puts SOL in the vault for gas and starts the agent with 0.003 SOL; when a vault closes, the server returns the agent's leftover gas to the owner. New token accounts' rent also comes from the agent's gas.
+- **Prices**: on mainnet the SOL price that caps SOL→USDC conversions is read from Pyth's SOL/USD account (`7UVimffxr9ow1uXYxsr4LHAcV58mLzhmwaeKvJ1pjLiE`), checked on-chain to be owned by Pyth's receiver, fully verified, and at most ten minutes old. Test networks use an admin-set price, which mock swaps need.
+- **Platform key**: deploys and upgrades the program, holds the `set_paused` kill switch, and on test networks sets the mock price, co-signs mock swaps and pays mirror tokens' rent (test SOL). It pays no agent's fees.
 
 ## Copy trading
 
@@ -112,7 +114,7 @@ Mainnet stays off until `MAINNET_ENABLED=true`. Before turning it on:
 3. **Deploy** with an upgrade authority held by a [Squads](https://squads.so) multisig, not a single key.
 4. **Keep the mainnet platform key in a key manager** (AWS KMS or similar), not a file. It pays agents' fees and administers the config: price updates and the `set_paused` kill switch. It can never move vault funds.
 5. **Use a paid RPC** (Helius) for `MAINNET_RPC_URL`; the public endpoint rate-limits.
-6. **Decide fees**: the platform key pays every agent transaction.
+6. **Fund the platform key a little**: it pays only for the deploy, upgrades and the pause switch. Agents pay their own fees from owners' deposits, and SOL prices come from Pyth.
 7. Set `MAINNET_ENABLED=true` for a small group first. On start the server creates mainnet's live config around real USDC (`init_live_config`). To stop all agent trading at once, pause the network (`Chain::set_paused`).
 
 ## API
