@@ -1,0 +1,15 @@
+# Test-only stand-in for Jupiter v6, loaded at Jupiter's address in the vault's
+# LiteSVM tests. Never deployed. Its own workspace keeps it out of `anchor build`.
+[package]
+name = "fake_jupiter"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+solana-program = "2.3"
+
+[workspace]

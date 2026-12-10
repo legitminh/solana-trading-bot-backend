@@ -170,7 +170,8 @@ fn fmt_units(amount: u64, decimals: u32) -> String {
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
-/// Keeps a test network's mock swap price near the real SOL/USD price.
+/// Keeps a network's SOL price near the real SOL/USD price: mock swaps trade at
+/// it, and on mainnet it caps how much SOL one conversion to USDC may use.
 pub fn spawn_price_feed(net: std::sync::Arc<Net>) {
     tokio::spawn(async move {
         let http = reqwest::Client::new();

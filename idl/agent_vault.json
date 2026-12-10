@@ -11,7 +11,8 @@
       "name": "close_vault",
       "docs": [
         "Owner closes the vault: all USDC to the owner's token account, the vault's",
-        "token account closed, and every lamport returned."
+        "token account closed, and every lamport returned. Withdraw other tokens",
+        "first with `withdraw_token`."
       ],
       "discriminator": [
         141,
@@ -587,8 +588,8 @@
     {
       "name": "init_config",
       "docs": [
-        "One-time setup by the platform admin. Creates the config PDA and the mock",
-        "USDC mint (mint authority = config PDA)."
+        "Test networks: the admin creates the config PDA and a mock USDC mint",
+        "(mint authority = config PDA). Swaps are mock swaps."
       ],
       "discriminator": [
         23,
@@ -664,9 +665,116 @@
       ]
     },
     {
+      "name": "init_live_config",
+      "docs": [
+        "Mainnet: the admin creates the config PDA around the real USDC mint.",
+        "Swaps go through Jupiter; the SOL price only caps SOL→USDC conversions."
+      ],
+      "discriminator": [
+        164,
+        91,
+        142,
+        224,
+        59,
+        203,
+        138,
+        158
+      ],
+      "accounts": [
+        {
+          "name": "admin",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "config",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  99,
+                  111,
+                  110,
+                  102,
+                  105,
+                  103
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "usdc_mint"
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "price_usdc_per_sol",
+          "type": "u64"
+        }
+      ]
+    },
+    {
+      "name": "set_paused",
+      "docs": [
+        "Admin stops (or resumes) every agent trade on this network. Owners can",
+        "still deposit, withdraw and close while paused."
+      ],
+      "discriminator": [
+        91,
+        60,
+        125,
+        192,
+        176,
+        225,
+        166,
+        218
+      ],
+      "accounts": [
+        {
+          "name": "admin",
+          "signer": true,
+          "relations": [
+            "config"
+          ]
+        },
+        {
+          "name": "config",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  99,
+                  111,
+                  110,
+                  102,
+                  105,
+                  103
+                ]
+              }
+            ]
+          }
+        }
+      ],
+      "args": [
+        {
+          "name": "paused",
+          "type": "bool"
+        }
+      ]
+    },
+    {
       "name": "set_price",
       "docs": [
-        "Admin updates the mock swap price (USDC base units per 1 SOL)."
+        "Admin updates the SOL price (USDC base units per 1 SOL)."
       ],
       "discriminator": [
         16,
@@ -714,10 +822,431 @@
       ]
     },
     {
+      "name": "swap_jupiter",
+      "docs": [
+        "Mainnet, called by the agent: swaps `amount_in` of `source` for at least",
+        "`min_out` of `destination` through Jupiter v6, with the vault signing.",
+        "`remaining_accounts` and `data` are the route from Jupiter's",
+        "swap-instructions API, built with the vault as the user."
+      ],
+      "discriminator": [
+        114,
+        77,
+        187,
+        235,
+        145,
+        62,
+        115,
+        108
+      ],
+      "accounts": [
+        {
+          "name": "agent",
+          "signer": true,
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "vault",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  118,
+                  97,
+                  117,
+                  108,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "vault.owner",
+                "account": "Vault"
+              },
+              {
+                "kind": "account",
+                "path": "agent"
+              }
+            ]
+          }
+        },
+        {
+          "name": "config",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  99,
+                  111,
+                  110,
+                  102,
+                  105,
+                  103
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "source",
+          "writable": true
+        },
+        {
+          "name": "destination",
+          "writable": true
+        },
+        {
+          "name": "jupiter_program",
+          "address": "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4"
+        }
+      ],
+      "args": [
+        {
+          "name": "amount_in",
+          "type": "u64"
+        },
+        {
+          "name": "min_out",
+          "type": "u64"
+        },
+        {
+          "name": "data",
+          "type": "bytes"
+        }
+      ]
+    },
+    {
+      "name": "swap_mock",
+      "docs": [
+        "Test networks, signed by the agent and the admin: buys (`side` 0) or sells",
+        "(`side` 1) the mirror token of `mainnet_mint`. The admin supplies",
+        "`amount_out` from the live mainnet price. Buys burn mock USDC and mint the",
+        "mirror token; sells do the reverse."
+      ],
+      "discriminator": [
+        235,
+        68,
+        150,
+        12,
+        153,
+        34,
+        107,
+        171
+      ],
+      "accounts": [
+        {
+          "name": "agent",
+          "signer": true,
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "admin",
+          "docs": [
+            "The admin vouches for the price and pays for new mirror accounts."
+          ],
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "vault",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  118,
+                  97,
+                  117,
+                  108,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "vault.owner",
+                "account": "Vault"
+              },
+              {
+                "kind": "account",
+                "path": "agent"
+              }
+            ]
+          }
+        },
+        {
+          "name": "config",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  99,
+                  111,
+                  110,
+                  102,
+                  105,
+                  103
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "usdc_mint",
+          "writable": true
+        },
+        {
+          "name": "vault_usdc",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "account",
+                "path": "vault"
+              },
+              {
+                "kind": "const",
+                "value": [
+                  6,
+                  221,
+                  246,
+                  225,
+                  215,
+                  101,
+                  161,
+                  147,
+                  217,
+                  203,
+                  225,
+                  70,
+                  206,
+                  235,
+                  121,
+                  172,
+                  28,
+                  180,
+                  133,
+                  237,
+                  95,
+                  91,
+                  55,
+                  145,
+                  58,
+                  140,
+                  245,
+                  133,
+                  126,
+                  255,
+                  0,
+                  169
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "usdc_mint"
+              }
+            ],
+            "program": {
+              "kind": "const",
+              "value": [
+                140,
+                151,
+                37,
+                143,
+                78,
+                36,
+                137,
+                241,
+                187,
+                61,
+                16,
+                41,
+                20,
+                142,
+                13,
+                131,
+                11,
+                90,
+                19,
+                153,
+                218,
+                255,
+                16,
+                132,
+                4,
+                142,
+                123,
+                216,
+                219,
+                233,
+                248,
+                89
+              ]
+            }
+          }
+        },
+        {
+          "name": "mirror_mint",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  109,
+                  105,
+                  114,
+                  114,
+                  111,
+                  114
+                ]
+              },
+              {
+                "kind": "arg",
+                "path": "mainnet_mint"
+              }
+            ]
+          }
+        },
+        {
+          "name": "vault_mirror",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "account",
+                "path": "vault"
+              },
+              {
+                "kind": "const",
+                "value": [
+                  6,
+                  221,
+                  246,
+                  225,
+                  215,
+                  101,
+                  161,
+                  147,
+                  217,
+                  203,
+                  225,
+                  70,
+                  206,
+                  235,
+                  121,
+                  172,
+                  28,
+                  180,
+                  133,
+                  237,
+                  95,
+                  91,
+                  55,
+                  145,
+                  58,
+                  140,
+                  245,
+                  133,
+                  126,
+                  255,
+                  0,
+                  169
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "mirror_mint"
+              }
+            ],
+            "program": {
+              "kind": "const",
+              "value": [
+                140,
+                151,
+                37,
+                143,
+                78,
+                36,
+                137,
+                241,
+                187,
+                61,
+                16,
+                41,
+                20,
+                142,
+                13,
+                131,
+                11,
+                90,
+                19,
+                153,
+                218,
+                255,
+                16,
+                132,
+                4,
+                142,
+                123,
+                216,
+                219,
+                233,
+                248,
+                89
+              ]
+            }
+          }
+        },
+        {
+          "name": "token_program",
+          "address": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        },
+        {
+          "name": "associated_token_program",
+          "address": "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "side",
+          "type": "u8"
+        },
+        {
+          "name": "mainnet_mint",
+          "type": "pubkey"
+        },
+        {
+          "name": "decimals",
+          "type": "u8"
+        },
+        {
+          "name": "amount_in",
+          "type": "u64"
+        },
+        {
+          "name": "amount_out",
+          "type": "u64"
+        }
+      ]
+    },
+    {
       "name": "trade",
       "docs": [
-        "Called by the agent key. Buys `usdc_amount` (base units) of USDC with the",
-        "vault's SOL."
+        "Test networks, called by the agent: buys `usdc_amount` (base units) of",
+        "mock USDC with the vault's SOL at the config price."
       ],
       "discriminator": [
         178,
@@ -947,6 +1476,335 @@
           "type": "u64"
         }
       ]
+    },
+    {
+      "name": "withdraw_token",
+      "docs": [
+        "Owner withdraws `amount` of any token the vault holds to their own",
+        "account; with `close`, also closes the vault's account and reclaims its rent."
+      ],
+      "discriminator": [
+        136,
+        235,
+        181,
+        5,
+        101,
+        109,
+        57,
+        81
+      ],
+      "accounts": [
+        {
+          "name": "owner",
+          "writable": true,
+          "signer": true,
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "vault",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  118,
+                  97,
+                  117,
+                  108,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "owner"
+              },
+              {
+                "kind": "account",
+                "path": "vault.agent",
+                "account": "Vault"
+              }
+            ]
+          }
+        },
+        {
+          "name": "mint"
+        },
+        {
+          "name": "vault_token",
+          "writable": true
+        },
+        {
+          "name": "owner_token",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "account",
+                "path": "owner"
+              },
+              {
+                "kind": "account",
+                "path": "token_program"
+              },
+              {
+                "kind": "account",
+                "path": "mint"
+              }
+            ],
+            "program": {
+              "kind": "const",
+              "value": [
+                140,
+                151,
+                37,
+                143,
+                78,
+                36,
+                137,
+                241,
+                187,
+                61,
+                16,
+                41,
+                20,
+                142,
+                13,
+                131,
+                11,
+                90,
+                19,
+                153,
+                218,
+                255,
+                16,
+                132,
+                4,
+                142,
+                123,
+                216,
+                219,
+                233,
+                248,
+                89
+              ]
+            }
+          }
+        },
+        {
+          "name": "token_program"
+        },
+        {
+          "name": "associated_token_program",
+          "address": "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "amount",
+          "type": "u64"
+        },
+        {
+          "name": "close",
+          "type": "bool"
+        }
+      ]
+    },
+    {
+      "name": "wrap_sol",
+      "docs": [
+        "Called by the agent: moves vault SOL into the vault's own wrapped-SOL",
+        "account, so Jupiter can convert it to USDC. The SOL stays in the vault."
+      ],
+      "discriminator": [
+        47,
+        62,
+        155,
+        172,
+        131,
+        205,
+        37,
+        201
+      ],
+      "accounts": [
+        {
+          "name": "payer",
+          "docs": [
+            "Pays for the wrapped-SOL account the first time."
+          ],
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "agent",
+          "signer": true,
+          "relations": [
+            "vault"
+          ]
+        },
+        {
+          "name": "vault",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  118,
+                  97,
+                  117,
+                  108,
+                  116
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "vault.owner",
+                "account": "Vault"
+              },
+              {
+                "kind": "account",
+                "path": "agent"
+              }
+            ]
+          }
+        },
+        {
+          "name": "config",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  99,
+                  111,
+                  110,
+                  102,
+                  105,
+                  103
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "wsol_mint",
+          "address": "So11111111111111111111111111111111111111112"
+        },
+        {
+          "name": "vault_wsol",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "account",
+                "path": "vault"
+              },
+              {
+                "kind": "const",
+                "value": [
+                  6,
+                  221,
+                  246,
+                  225,
+                  215,
+                  101,
+                  161,
+                  147,
+                  217,
+                  203,
+                  225,
+                  70,
+                  206,
+                  235,
+                  121,
+                  172,
+                  28,
+                  180,
+                  133,
+                  237,
+                  95,
+                  91,
+                  55,
+                  145,
+                  58,
+                  140,
+                  245,
+                  133,
+                  126,
+                  255,
+                  0,
+                  169
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "wsol_mint"
+              }
+            ],
+            "program": {
+              "kind": "const",
+              "value": [
+                140,
+                151,
+                37,
+                143,
+                78,
+                36,
+                137,
+                241,
+                187,
+                61,
+                16,
+                41,
+                20,
+                142,
+                13,
+                131,
+                11,
+                90,
+                19,
+                153,
+                218,
+                255,
+                16,
+                132,
+                4,
+                142,
+                123,
+                216,
+                219,
+                233,
+                248,
+                89
+              ]
+            }
+          }
+        },
+        {
+          "name": "token_program",
+          "address": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        },
+        {
+          "name": "associated_token_program",
+          "address": "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "lamports",
+          "type": "u64"
+        }
+      ]
     }
   ],
   "accounts": [
@@ -1002,6 +1860,45 @@
         35,
         100,
         57
+      ]
+    },
+    {
+      "name": "PausedSet",
+      "discriminator": [
+        171,
+        125,
+        127,
+        156,
+        233,
+        81,
+        68,
+        66
+      ]
+    },
+    {
+      "name": "Swapped",
+      "discriminator": [
+        217,
+        52,
+        52,
+        83,
+        147,
+        135,
+        96,
+        109
+      ]
+    },
+    {
+      "name": "TokenWithdrawn",
+      "discriminator": [
+        35,
+        57,
+        130,
+        51,
+        154,
+        247,
+        155,
+        142
       ]
     },
     {
@@ -1073,7 +1970,7 @@
     {
       "code": 6005,
       "name": "InsufficientFunds",
-      "msg": "Vault does not hold enough SOL"
+      "msg": "Vault does not hold enough funds"
     },
     {
       "code": 6006,
@@ -1088,7 +1985,57 @@
     {
       "code": 6008,
       "name": "SwapRouteNotImplemented",
-      "msg": "Only the devnet mock swap is implemented"
+      "msg": "Only the test-network mock swap is available here"
+    },
+    {
+      "code": 6009,
+      "name": "TradingPaused",
+      "msg": "Trading is paused on this network"
+    },
+    {
+      "code": 6010,
+      "name": "InvalidSide",
+      "msg": "Side is 0 (buy) or 1 (sell)"
+    },
+    {
+      "code": 6011,
+      "name": "MirrorDecimals",
+      "msg": "Mirror token decimals do not match"
+    },
+    {
+      "code": 6012,
+      "name": "LiveSwapOnly",
+      "msg": "Jupiter swaps run only on a live (non-mock) network"
+    },
+    {
+      "code": 6013,
+      "name": "SameAsset",
+      "msg": "Source and destination are the same asset"
+    },
+    {
+      "code": 6014,
+      "name": "NotAgainstUsdc",
+      "msg": "A swap must have the vault's USDC on exactly one side"
+    },
+    {
+      "code": 6015,
+      "name": "RouteTouchesVault",
+      "msg": "The swap route may not touch other vault accounts"
+    },
+    {
+      "code": 6016,
+      "name": "SwapOverspent",
+      "msg": "The swap spent more than allowed"
+    },
+    {
+      "code": 6017,
+      "name": "SwapUnderdelivered",
+      "msg": "The swap returned less than the minimum"
+    },
+    {
+      "code": 6018,
+      "name": "AccountNotEmpty",
+      "msg": "Token account still holds a balance"
     }
   ],
   "types": [
@@ -1114,6 +2061,16 @@
           },
           {
             "name": "mock",
+            "docs": [
+              "Test network: swaps are minted mock swaps, never Jupiter."
+            ],
+            "type": "bool"
+          },
+          {
+            "name": "paused",
+            "docs": [
+              "Admin kill switch for every agent trade on this network."
+            ],
             "type": "bool"
           },
           {
@@ -1159,6 +2116,78 @@
           {
             "name": "lamports",
             "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "PausedSet",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "paused",
+            "type": "bool"
+          }
+        ]
+      }
+    },
+    {
+      "name": "Swapped",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "vault",
+            "type": "pubkey"
+          },
+          {
+            "name": "input_mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "output_mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "amount_in",
+            "type": "u64"
+          },
+          {
+            "name": "amount_out",
+            "type": "u64"
+          },
+          {
+            "name": "mainnet_mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "ts",
+            "type": "i64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "TokenWithdrawn",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "vault",
+            "type": "pubkey"
+          },
+          {
+            "name": "mint",
+            "type": "pubkey"
+          },
+          {
+            "name": "amount",
+            "type": "u64"
+          },
+          {
+            "name": "closed",
+            "type": "bool"
           }
         ]
       }
@@ -1226,10 +2255,20 @@
           },
           {
             "name": "total_usdc_bought",
+            "docs": [
+              "USDC received: SOL conversions and sells."
+            ],
             "type": "u64"
           },
           {
             "name": "trades",
+            "type": "u64"
+          },
+          {
+            "name": "total_usdc_spent",
+            "docs": [
+              "USDC spent on buys."
+            ],
             "type": "u64"
           },
           {

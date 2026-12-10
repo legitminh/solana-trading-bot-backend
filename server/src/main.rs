@@ -77,7 +77,8 @@ async fn main() -> anyhow::Result<()> {
     wallets::spawn_workers(state.clone());
     paper::spawn_snapshots(state.clone());
     discovery::spawn(state.clone());
-    for net in state.nets.iter().filter(|n| !n.network.real_money()) {
+    // Test networks price mock swaps with it; mainnet caps SOL→USDC conversions with it.
+    for net in state.nets.iter() {
         scheduler::spawn_price_feed(net.clone());
     }
 
@@ -137,8 +138,12 @@ async fn bootstrap_chain(net: &networks::Net, fallback_price: u64) {
     let network = net.network.as_str();
     tracing::info!(network, %platform, program = %net.chain.program_id, "chain");
     if net.network.real_money() {
-        // The current program's config is a mock swap; never create it where money is real.
-        tracing::warn!("mainnet: not creating a program config; mainnet swaps need the Jupiter vault program");
+        // Mainnet's config is always a live (Jupiter) config around real USDC, never a mock.
+        let price = scheduler::fetch_sol_price(&reqwest::Client::new()).await.unwrap_or(fallback_price);
+        match net.chain.ensure_live_config(&net.platform, price).await {
+            Ok(cfg) => tracing::info!(network, usdc_mint = %cfg.usdc_mint, paused = cfg.paused, "live program config ready"),
+            Err(e) => tracing::warn!(network, "live program config not ready (is the program deployed and the platform key funded?): {e:#}"),
+        }
         return;
     }
     match net.chain.rpc.get_balance(&platform).await {

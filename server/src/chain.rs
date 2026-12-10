@@ -1,5 +1,6 @@
 //! Thin client for the agent_vault program: PDAs, account decoding and the
-//! instructions the backend sends (init_config, set_price, trade).
+//! instructions the backend sends (config setup, prices, pausing, and the
+//! agent's trades and swaps).
 
 use anyhow::{anyhow, bail, Result};
 use sha2::{Digest, Sha256};
@@ -14,6 +15,10 @@ use std::str::FromStr;
 pub const SYSTEM_PROGRAM: Pubkey = solana_sdk::system_program::ID;
 pub fn token_program() -> Pubkey { Pubkey::from_str("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA").unwrap() }
 pub fn ata_program() -> Pubkey { Pubkey::from_str("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL").unwrap() }
+pub fn jupiter_program() -> Pubkey { Pubkey::from_str("JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4").unwrap() }
+pub fn native_mint() -> Pubkey { Pubkey::from_str("So11111111111111111111111111111111111111112").unwrap() }
+/// Circle's USDC on mainnet: the cash of every mainnet vault.
+pub fn mainnet_usdc() -> Pubkey { Pubkey::from_str("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v").unwrap() }
 
 pub struct Chain {
     pub rpc: RpcClient,
@@ -32,6 +37,8 @@ pub struct VaultState {
     pub total_lamports_spent: u64,
     pub total_usdc_bought: u64,
     pub trades: u64,
+    /// USDC spent on buys (vault v2).
+    pub total_usdc_spent: u64,
     /// Total lamports held, including the rent-exempt reserve.
     pub lamports: u64,
     /// Lamports the agent may still spend.
@@ -45,6 +52,8 @@ pub struct ProgramConfig {
     pub usdc_mint: Pubkey,
     pub price_usdc_per_sol: u64,
     pub mock: bool,
+    /// Admin kill switch: no agent trades on this network while set.
+    pub paused: bool,
 }
 
 fn discriminator(namespace: &str, name: &str) -> [u8; 8] {
@@ -86,7 +95,10 @@ impl Chain {
         };
         if acc.data.len() < 8 || acc.data[..8] != discriminator("account", "Config") { bail!("config account has the wrong type"); }
         let mut r = Reader(&acc.data[8..]);
-        Ok(Some(ProgramConfig { admin: r.pubkey()?, usdc_mint: r.pubkey()?, price_usdc_per_sol: r.u64()?, mock: r.bool()? }))
+        let (admin, usdc_mint, price_usdc_per_sol, mock) = (r.pubkey()?, r.pubkey()?, r.u64()?, r.bool()?);
+        // A v1 config has no pause flag (and the v2 program cannot read it; see the README).
+        let paused = r.bool().unwrap_or(false);
+        Ok(Some(ProgramConfig { admin, usdc_mint, price_usdc_per_sol, mock, paused }))
     }
 
     pub async fn vault(&self, address: &Pubkey) -> Result<Option<VaultState>> {
@@ -105,6 +117,7 @@ impl Chain {
         let total_lamports_spent = r.u64()?;
         let total_usdc_bought = r.u64()?;
         let trades = r.u64()?;
+        let total_usdc_spent = r.u64().unwrap_or(0);
         let rent = self.rpc.get_minimum_balance_for_rent_exemption(acc.data.len()).await?;
         let usdc_balance = match self.program_config().await? {
             Some(cfg) => self
@@ -127,6 +140,7 @@ impl Chain {
             total_lamports_spent,
             total_usdc_bought,
             trades,
+            total_usdc_spent,
             lamports: acc.lamports,
             spendable_lamports: acc.lamports.saturating_sub(rent),
             usdc_balance,
@@ -174,6 +188,123 @@ impl Chain {
         self.send(&[ix], admin, &[]).await
     }
 
+    /// Mainnet: creates the config PDA around real USDC if it does not exist yet.
+    /// Swaps there go through Jupiter; the SOL price only caps SOL→USDC conversions.
+    pub async fn ensure_live_config(&self, admin: &Keypair, price: u64) -> Result<ProgramConfig> {
+        if let Some(cfg) = self.program_config().await? {
+            if cfg.mock { bail!("this network's program config is a mock config; mainnet needs a live one"); }
+            return Ok(cfg);
+        }
+        let mut data = discriminator("global", "init_live_config").to_vec();
+        data.extend_from_slice(&price.to_le_bytes());
+        let ix = Instruction {
+            program_id: self.program_id,
+            accounts: vec![
+                AccountMeta::new(admin.pubkey(), true),
+                AccountMeta::new(self.config_pda(), false),
+                AccountMeta::new_readonly(mainnet_usdc(), false),
+                AccountMeta::new_readonly(SYSTEM_PROGRAM, false),
+            ],
+            data,
+        };
+        self.send(&[ix], admin, &[]).await?;
+        self.program_config().await?.ok_or_else(|| anyhow!("config missing after init"))
+    }
+
+    /// Admin kill switch for every agent trade on this network.
+    pub async fn set_paused(&self, admin: &Keypair, paused: bool) -> Result<Signature> {
+        let mut data = discriminator("global", "set_paused").to_vec();
+        data.push(paused as u8);
+        let ix = Instruction {
+            program_id: self.program_id,
+            accounts: vec![AccountMeta::new_readonly(admin.pubkey(), true), AccountMeta::new(self.config_pda(), false)],
+            data,
+        };
+        self.send(&[ix], admin, &[]).await
+    }
+
+    pub fn mirror_mint(&self, mainnet_mint: &Pubkey) -> Pubkey {
+        Pubkey::find_program_address(&[b"mirror", mainnet_mint.as_ref()], &self.program_id).0
+    }
+
+    /// Test networks: a buy (`buy`) or sell of the mirror token of `mainnet_mint`.
+    /// The admin (platform key) co-signs `amount_out`, which it priced from mainnet.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn swap_mock(&self, admin: &Keypair, agent: &Keypair, vault: &Pubkey, usdc_mint: &Pubkey, buy: bool,
+        mainnet_mint: &Pubkey, decimals: u8, amount_in: u64, amount_out: u64) -> Result<Signature> {
+        let mirror = self.mirror_mint(mainnet_mint);
+        let mut data = discriminator("global", "swap_mock").to_vec();
+        data.push(if buy { 0 } else { 1 });
+        data.extend_from_slice(mainnet_mint.as_ref());
+        data.push(decimals);
+        data.extend_from_slice(&amount_in.to_le_bytes());
+        data.extend_from_slice(&amount_out.to_le_bytes());
+        let ix = Instruction {
+            program_id: self.program_id,
+            accounts: vec![
+                AccountMeta::new_readonly(agent.pubkey(), true),
+                AccountMeta::new(admin.pubkey(), true),
+                AccountMeta::new(*vault, false),
+                AccountMeta::new_readonly(self.config_pda(), false),
+                AccountMeta::new(*usdc_mint, false),
+                AccountMeta::new(Self::ata(vault, usdc_mint), false),
+                AccountMeta::new(mirror, false),
+                AccountMeta::new(Self::ata(vault, &mirror), false),
+                AccountMeta::new_readonly(token_program(), false),
+                AccountMeta::new_readonly(ata_program(), false),
+                AccountMeta::new_readonly(SYSTEM_PROGRAM, false),
+            ],
+            data,
+        };
+        self.send(&[ix], admin, &[agent]).await
+    }
+
+    /// Moves vault SOL into the vault's own wrapped-SOL account (the payer funds
+    /// that account the first time), ready for a Jupiter SOL→USDC swap.
+    pub fn wrap_sol_ix(&self, payer: &Pubkey, agent: &Pubkey, vault: &Pubkey, lamports: u64) -> Instruction {
+        let mut data = discriminator("global", "wrap_sol").to_vec();
+        data.extend_from_slice(&lamports.to_le_bytes());
+        Instruction {
+            program_id: self.program_id,
+            accounts: vec![
+                AccountMeta::new(*payer, true),
+                AccountMeta::new_readonly(*agent, true),
+                AccountMeta::new(*vault, false),
+                AccountMeta::new_readonly(self.config_pda(), false),
+                AccountMeta::new_readonly(native_mint(), false),
+                AccountMeta::new(Self::ata(vault, &native_mint()), false),
+                AccountMeta::new_readonly(token_program(), false),
+                AccountMeta::new_readonly(ata_program(), false),
+                AccountMeta::new_readonly(SYSTEM_PROGRAM, false),
+            ],
+            data,
+        }
+    }
+
+    /// Mainnet: the vault's swap through Jupiter. `route` is the account list and
+    /// `route_data` the instruction data of Jupiter's swap instruction, built with
+    /// the vault as the user; the program checks the outcome against `amount_in`
+    /// and `min_out`.
+    pub fn swap_jupiter_ix(&self, agent: &Pubkey, vault: &Pubkey, source: &Pubkey, destination: &Pubkey,
+        amount_in: u64, min_out: u64, route: &[AccountMeta], route_data: &[u8]) -> Instruction {
+        let mut data = discriminator("global", "swap_jupiter").to_vec();
+        data.extend_from_slice(&amount_in.to_le_bytes());
+        data.extend_from_slice(&min_out.to_le_bytes());
+        data.extend_from_slice(&(route_data.len() as u32).to_le_bytes());
+        data.extend_from_slice(route_data);
+        let mut accounts = vec![
+            AccountMeta::new_readonly(*agent, true),
+            AccountMeta::new(*vault, false),
+            AccountMeta::new_readonly(self.config_pda(), false),
+            AccountMeta::new(*source, false),
+            AccountMeta::new(*destination, false),
+            AccountMeta::new_readonly(jupiter_program(), false),
+        ];
+        // The route's own signer flags are dropped: only the vault signs, inside the program.
+        accounts.extend(route.iter().map(|m| AccountMeta { pubkey: m.pubkey, is_signer: false, is_writable: m.is_writable }));
+        Instruction { program_id: self.program_id, accounts, data }
+    }
+
     /// Agent-signed buy of `usdc_amount` USDC base units; the platform key pays the fee.
     pub async fn trade(&self, fee_payer: &Keypair, agent: &Keypair, vault: &Pubkey, usdc_mint: &Pubkey, usdc_amount: u64) -> Result<Signature> {
         let mut data = discriminator("global", "trade").to_vec();
@@ -202,4 +333,75 @@ fn describe_rpc_error(e: &solana_client::client_error::ClientError) -> String {
         return rest.split(['.', '"', '\n']).next().unwrap_or(rest).trim().to_string();
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs the backend's instruction builders against a real validator with the
+    /// vault program loaded (opt-in: `VAULT_TEST_RPC=http://127.0.0.1:8899 cargo test -- --ignored`).
+    /// Set `VAULT_TEST_ADMIN` to the config admin's keypair file when the config already exists.
+    #[tokio::test]
+    #[ignore]
+    async fn builders_match_the_deployed_program() {
+        let rpc_url = std::env::var("VAULT_TEST_RPC").expect("set VAULT_TEST_RPC");
+        let program = Pubkey::from_str("6SduG7xMxjzcBX9GWfpnF2Cfq1nBJpygsKRTCqTqP7Gu").unwrap();
+        let chain = Chain::new(&rpc_url, program);
+        let admin = match std::env::var("VAULT_TEST_ADMIN") {
+            Ok(path) => solana_sdk::signature::read_keypair_file(&path).expect("VAULT_TEST_ADMIN keypair"),
+            Err(_) => Keypair::new(),
+        };
+        let (owner, agent) = (Keypair::new(), Keypair::new());
+        for k in [&admin, &owner] {
+            let sig = chain.rpc.request_airdrop(&k.pubkey(), 10_000_000_000).await.unwrap();
+            while !chain.rpc.confirm_transaction(&sig).await.unwrap() { tokio::time::sleep(std::time::Duration::from_millis(200)).await; }
+        }
+        // A fresh validator has no config yet; an existing one keeps its own admin.
+        let cfg = chain.ensure_config(&admin, 150_000_000).await.unwrap();
+        assert!(cfg.mock && !cfg.paused);
+        assert_eq!(cfg.admin, admin.pubkey(), "the config belongs to another admin: set VAULT_TEST_ADMIN to its keypair");
+
+        let vault = chain.vault_pda(&owner.pubkey(), &agent.pubkey());
+        let ix = |name: &str, args: &[u8], accounts: Vec<AccountMeta>| {
+            let mut data = discriminator("global", name).to_vec();
+            data.extend_from_slice(args);
+            Instruction { program_id: program, accounts, data }
+        };
+        let mut limits = 10u64.to_le_bytes().to_vec();
+        limits.extend_from_slice(&1_000_000u64.to_le_bytes());
+        let create = ix("create_vault", &limits, vec![
+            AccountMeta::new(owner.pubkey(), true), AccountMeta::new_readonly(agent.pubkey(), false), AccountMeta::new_readonly(chain.config_pda(), false),
+            AccountMeta::new_readonly(cfg.usdc_mint, false), AccountMeta::new(vault, false), AccountMeta::new(Chain::ata(&vault, &cfg.usdc_mint), false),
+            AccountMeta::new_readonly(token_program(), false), AccountMeta::new_readonly(ata_program(), false), AccountMeta::new_readonly(SYSTEM_PROGRAM, false),
+        ]);
+        let deposit = ix("deposit", &1_000_000_000u64.to_le_bytes(), vec![
+            AccountMeta::new(owner.pubkey(), true), AccountMeta::new(vault, false), AccountMeta::new_readonly(SYSTEM_PROGRAM, false),
+        ]);
+        let mut on = limits.clone();
+        on.push(1);
+        let activate = ix("configure", &on, vec![AccountMeta::new(owner.pubkey(), true), AccountMeta::new(vault, false)]);
+        chain.send(&[create, deposit, activate], &owner, &[]).await.unwrap();
+
+        // SOL → mock USDC, then a mock buy and sell of a mainnet token's mirror.
+        chain.trade(&admin, &agent, &vault, &cfg.usdc_mint, 1_000_000).await.unwrap();
+        let bonk = Pubkey::new_unique();
+        chain.swap_mock(&admin, &agent, &vault, &cfg.usdc_mint, true, &bonk, 5, 400_000, 123_456).await.unwrap_err(); // too soon: 10 s interval
+        tokio::time::sleep(std::time::Duration::from_secs(11)).await;
+        chain.swap_mock(&admin, &agent, &vault, &cfg.usdc_mint, true, &bonk, 5, 400_000, 123_456).await.unwrap();
+        chain.swap_mock(&admin, &agent, &vault, &cfg.usdc_mint, false, &bonk, 5, 123_456, 500_000).await.unwrap();
+
+        let v = chain.vault(&vault).await.unwrap().unwrap();
+        assert_eq!((v.trades, v.total_usdc_spent, v.usdc_balance), (3, 400_000, 1_100_000));
+        let mirror = chain.rpc.get_token_account_balance(&Chain::ata(&vault, &chain.mirror_mint(&bonk))).await.unwrap();
+        assert_eq!(mirror.amount, "0");
+
+        // The admin can pause the network; the agent then cannot trade.
+        chain.set_paused(&admin, true).await.unwrap();
+        assert!(chain.program_config().await.unwrap().unwrap().paused);
+        tokio::time::sleep(std::time::Duration::from_secs(11)).await;
+        let err = chain.trade(&admin, &agent, &vault, &cfg.usdc_mint, 1_000_000).await.unwrap_err().to_string();
+        assert!(err.contains("paused"), "{err}");
+        chain.set_paused(&admin, false).await.unwrap();
+    }
 }

@@ -14,10 +14,10 @@ Phantom wallet ──signs──▶ agent_vault program (on-chain)  ◀──sig
 
 - **Users** sign up with Google, GitHub, or email and password (argon2). No wallet is needed until an agent is funded. OAuth uses the authorization-code flow with PKCE and a single-use state (10-minute expiry). A provider account links to an existing account only by a **verified** email, and the session token comes back in a URL fragment, so it never reaches a server log.
 - **Agents**: up to 4 per user. Each one gets an ed25519 keypair. The public key is its identity (the vault's `agent` field and the signer of every trade), and the secret is AES-256-GCM encrypted under `AGENT_MASTER_KEY`. Every event the agent records is signed by its key, and the API reports `verified` for each one.
-- **Vault** (`onchain/programs/agent_vault`): one PDA per (owner wallet, agent key). The owner deposits, sets the interval and cap, starts or pauses it, withdraws, and closes it. The agent can only call `trade`, and only while the vault is active, the interval has elapsed and the amount is at most the cap (hard ceiling: 1 USDC). Funds can never leave the vault except back to the owner.
+- **Vault** (`onchain/programs/agent_vault`): one PDA per (owner wallet, agent key). The owner deposits SOL or USDC, sets the interval and cap, starts or pauses it, withdraws any token, and closes it. USDC is the vault's cash. The agent can only swap between assets the vault holds, with the vault's USDC on one side of every swap. Spending (buying with USDC, or converting SOL at the config price) needs an active vault, the interval elapsed and at most the cap per trade (hard ceiling: 1 USDC until the program is audited). Funds can never leave the vault except back to the owner, and the admin can pause all trading on a network (`set_paused`).
 - **Run/pause and the interval live on-chain** (`configure`, signed in Phantom). The server mirrors that state when the app calls `POST /api/agents/:id/sync`.
 - **Scheduler**: claims due agents with `FOR UPDATE SKIP LOCKED` plus a lease, so several replicas can run safely. Each wake calls `decide()` in `server/src/scheduler.rs` (today: buy `min(cap, affordable)`). That's where strategy logic goes.
-- **Swaps**: on localnet/devnet, `trade` is a mock swap. SOL moves to the config PDA at an admin-set price (kept near the live SOL/USD price), and test USDC is minted into the vault. A mainnet route (a Jupiter CPI) is **not implemented**; the program rejects `trade` when `mock` is off.
+- **Swaps**: on localnet/devnet the config is a mock config. `trade` moves SOL to the config PDA at an admin-set price (kept near the live SOL/USD price) and mints test USDC into the vault. `swap_mock` buys and sells a "mirror" token of any mainnet mint: the platform key co-signs the amount it priced from mainnet, and mock tokens are minted and burned. On mainnet the config is live: `wrap_sol` moves vault SOL into the vault's wrapped-SOL account and `swap_jupiter` routes a swap through Jupiter v6 with the vault signing. The program then checks that only the named source and destination changed, that the source dropped by at most `amount_in`, the destination rose by at least `min_out`, and no other vault account was in the route.
 - **Fees**: the platform key pays transaction fees for agent trades and administers the program config.
 
 ## Copy trading (paper)
@@ -46,6 +46,20 @@ cargo run --manifest-path server/Cargo.toml   # API on :8080 (from this folder, 
 ```
 
 On first start the server airdrops the platform key, creates the program config and the test USDC mint, and runs migrations.
+
+After upgrading the program to a new account layout (vault v2 added `paused` and `total_usdc_spent`), restart `./scripts/localnet.sh`: it resets the ledger, and the server creates a fresh config. Close any localnet or devnet vaults made with the old program first.
+
+### Program tests
+
+```sh
+./scripts/build-program.sh                         # builds agent_vault.so and the test-only fake Jupiter
+cargo test --manifest-path onchain/tests-litesvm/Cargo.toml
+# The backend's instruction builders against a running validator with the program loaded:
+VAULT_TEST_RPC=http://127.0.0.1:8899 VAULT_TEST_ADMIN=onchain/keys/platform.json \
+  cargo test --manifest-path server/Cargo.toml -- --ignored
+```
+
+The LiteSVM tests load the built program and put a fake Jupiter (`onchain/test-programs/fake_jupiter`) at Jupiter's address. It plays honest and hostile routes: overspending, underpaying, paying from the wrong account, touching another vault account, a different program, someone else's key. Every hostile route must fail and leave the vault unchanged.
 
 To run the server in a container too: `docker compose --profile server up --build`.
 
@@ -100,6 +114,7 @@ The pieces map directly onto managed services:
 
 ```
 onchain/      Anchor workspace (programs/agent_vault), lockfile pinned for the SBF toolchain
+              tests-litesvm/ (program tests), test-programs/fake_jupiter (test-only)
 server/       axum API, scheduler, migrations, Dockerfile
 idl/          generated IDL
 scripts/      build-program, localnet, setup-keys, deploy-devnet, verify-ledger
