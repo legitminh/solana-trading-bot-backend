@@ -129,12 +129,30 @@ async fn run(state: &AppState, net: &networks::Net, user: Uuid, usdc_mint: &Pubk
     assert_eq!(last.3, Some(1.0));
     assert_eq!(net.chain.token_balance(&vault_usdc).await?, cash - 1_000_000);
 
+    // The trades tab: the vault's mirror token shows as BONK, and the vault's limits are there.
+    let view = crate::trades::trades(State(state.clone()), AuthUser(user), Path(agent.id), axum::extract::Query(crate::wallets::PageQuery { page: None, per_page: None }))
+        .await.map_err(|e| anyhow::anyhow!("{e}"))?;
+    let v = serde_json::to_value(&view.0)?;
+    let cap = &v["capability"];
+    assert_eq!((cap["network"].as_str(), cap["real_money"].as_bool(), cap["network_paused"].as_bool()), (Some("localnet"), Some(false), Some(false)), "{cap}");
+    assert_eq!(cap["vault"]["max_usdc_per_trade"], 1_000_000);
+    assert_eq!(cap["holdings"][0]["mint"], BONK, "{cap}");
+    assert!(cap["holdings"][0]["mirror"].is_string());
+    assert_eq!(v["trades"]["total"], 1);
+
     // The leader sells everything: so does the agent, back to USDC.
     paper::on_leader_trades(state, &leader, &[leader_trade(Side::Sell, 600.0, 20_000_000.0)]).await;
     let last: (String, Option<String>, Option<String>) = sqlx::query_as("SELECT kind, tx_signature, note FROM paper_ledger WHERE agent_id = $1 ORDER BY seq DESC LIMIT 1").bind(agent.id).fetch_one(&state.db).await?;
     assert_eq!(last.0, "sell", "ledger: {last:?}");
     assert!(last.1.is_some());
     assert_eq!(net.chain.token_balance(&mirror).await?, 0);
+    let view = crate::trades::trades(State(state.clone()), AuthUser(user), Path(agent.id), axum::extract::Query(crate::wallets::PageQuery { page: None, per_page: None }))
+        .await.map_err(|e| anyhow::anyhow!("{e}"))?;
+    let v = serde_json::to_value(&view.0)?;
+    assert_eq!(v["capability"]["holdings"].as_array().map(|h| h.len()), Some(0));
+    let rows = v["trades"]["items"].as_array().unwrap();
+    assert_eq!(rows.iter().map(|r| r["side"].as_str().unwrap()).collect::<Vec<_>>(), ["sell", "buy"]);
+    assert!(rows.iter().all(|r| r["tx_signature"].is_string() && r["leader_signature"].is_string() && r["network"] == "localnet"));
 
     // One verifiable ledger across paper and localnet.
     let verified = paper::verify(State(state.clone()), AuthUser(user), Path(agent.id)).await.map_err(|e| anyhow::anyhow!("{e}"))?;

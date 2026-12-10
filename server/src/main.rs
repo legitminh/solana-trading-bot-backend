@@ -18,6 +18,7 @@ mod discovery;
 mod feed;
 mod networks;
 mod jupiter;
+mod trades;
 mod live;
 #[cfg(test)]
 mod live_e2e;
@@ -104,6 +105,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/agents/{id}", get(agents::get).patch(agents::rename).delete(agents::delete))
         .route("/api/agents/{id}/sync", post(agents::sync))
         .route("/api/agents/{id}/events", get(agents::events))
+        .route("/api/agents/{id}/trades", get(trades::trades))
         .route("/api/copy/defaults", get(paper::defaults))
         .route("/api/copy/check-script", post(paper::check_script))
         .route("/api/leaderboard", get(wallets::leaderboard))
