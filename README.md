@@ -97,7 +97,7 @@ Each network can have its own `…_PLATFORM_KEYPAIR` (test networks fall back to
 
 ### Devnet
 
-1. Fund the platform key with about 2.5 devnet SOL at <https://faucet.solana.com> (`solana-keygen pubkey onchain/keys/platform.json`).
+1. Fund the platform key with at least 2 devnet SOL at <https://faucet.solana.com> (`solana-keygen pubkey onchain/keys/platform.json`). The command-line faucet is usually rate limited; the script checks the balance first and stops before spending anything.
 2. `./scripts/deploy-devnet.sh`: deploys the program and turns devnet on in `.env` next to localnet.
 3. Restart the server. It creates devnet's config and test USDC mint, and keeps the test SOL price current.
 
