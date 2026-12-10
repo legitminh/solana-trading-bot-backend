@@ -10,7 +10,7 @@ use axum::extract::{Path, Query, State};
 use axum::Json;
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr;
 
 pub const WINDOWS: [i32; 3] = [90, 180, 365];
@@ -69,7 +69,7 @@ fn sol_on(prices: &BTreeMap<NaiveDate, f64>, day: NaiveDate) -> Option<f64> {
     prices.range(..=day).next_back().map(|(_, p)| *p)
 }
 
-fn value(mut t: Trade, sol: &BTreeMap<NaiveDate, f64>) -> Trade {
+pub fn value(mut t: Trade, sol: &BTreeMap<NaiveDate, f64>) -> Trade {
     t.usd = match t.quote {
         Quote::USD => Some(t.quote_amount),
         Quote::SOL => sol_on(sol, t.ts.date_naive()).map(|p| p * t.quote_amount),
@@ -113,6 +113,31 @@ impl From<TradeRow> for Trade {
             token_amount: r.token_amount, quote: if r.quote == "SOL" { Quote::SOL } else { Quote::USD }, quote_amount: r.quote_amount, usd: r.usd,
         }
     }
+}
+
+/// Records live trades in market_trades (and in wallet_trades when the wallet is
+/// tracked). Returns only trades not seen before, so nothing is signalled twice,
+/// even with several server replicas.
+pub async fn observe(state: &AppState, wallet: &str, trades: &[Trade], source: &str) -> Result<Vec<Trade>> {
+    let mut fresh = Vec::new();
+    for t in trades {
+        let new: Option<String> = sqlx::query_scalar(
+            "INSERT INTO market_trades (signature, wallet, ts, side, mint, token_amount, quote, quote_amount, usd, source)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT DO NOTHING RETURNING signature",
+        )
+        .bind(&t.signature).bind(wallet).bind(t.ts).bind(t.side.as_str()).bind(&t.mint).bind(t.token_amount)
+        .bind(if t.quote == Quote::SOL { "SOL" } else { "USD" }).bind(t.quote_amount).bind(t.usd).bind(source)
+        .fetch_optional(&state.db).await?;
+        if new.is_some() {
+            fresh.push(t.clone());
+        }
+    }
+    let tracked: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM wallets WHERE address = $1)").bind(wallet).fetch_one(&state.db).await?;
+    if tracked {
+        insert_trades(state, wallet, trades).await?;
+    }
+    fresh.sort_by_key(|t| t.ts);
+    Ok(fresh)
 }
 
 pub async fn load_trades(state: &AppState, wallet: &str) -> Result<Vec<Trade>> {
@@ -207,9 +232,15 @@ async fn sync_full(state: &AppState, wallet: &str) -> Result<()> {
     Ok(())
 }
 
-/// New swaps since the last poll, oldest first.
-pub async fn poll_new(state: &AppState, wallet: &str) -> Result<Vec<Trade>> {
-    let (newest,): (Option<String>,) = sqlx::query_as("SELECT newest_signature FROM wallets WHERE address = $1").bind(wallet).fetch_one(&state.db).await?;
+/// Swaps not seen before, oldest first. A 1-credit signature check runs first,
+/// so a quiet wallet costs almost nothing to watch.
+pub async fn poll_new(state: &AppState, wallet: &str, source: &str) -> Result<Vec<Trade>> {
+    let (newest, last_seen): (Option<String>, Option<String>) =
+        sqlx::query_as("SELECT newest_signature, last_seen_signature FROM wallets WHERE address = $1").bind(wallet).fetch_one(&state.db).await?;
+    let latest = state.history.latest_signature(&state.http, wallet).await?;
+    if latest.is_none() || latest == last_seen {
+        return Ok(vec![]);
+    }
     let sol = sol_prices(state).await;
     let mut fresh: Vec<Trade> = Vec::new();
     let mut before: Option<String> = None;
@@ -232,17 +263,17 @@ pub async fn poll_new(state: &AppState, wallet: &str) -> Result<Vec<Trade>> {
             for t in fresh.iter_mut().filter(|t| t.usd.is_none() && t.quote == Quote::SOL) { t.usd = Some(t.quote_amount * p); }
         }
     }
-    let inserted = insert_trades(state, wallet, &fresh).await?;
-    if let Some(sig) = first_sig {
-        sqlx::query("UPDATE wallets SET newest_signature = $2 WHERE address = $1").bind(wallet).bind(sig).execute(&state.db).await?;
-    }
-    fresh.sort_by_key(|t| t.ts);
-    if inserted < fresh.len() {
-        // Already stored (another replica got there first): do not signal twice.
-        let mut seen = HashSet::new();
-        fresh.retain(|t| seen.insert(t.signature.clone()));
-    }
-    Ok(fresh)
+    sqlx::query("UPDATE wallets SET newest_signature = COALESCE($2, newest_signature), last_seen_signature = $3 WHERE address = $1")
+        .bind(wallet).bind(first_sig).bind(&latest).execute(&state.db).await?;
+    observe(state, wallet, &fresh, source).await
+}
+
+/// Wallets that meet the default rule now.
+async fn qualifying(state: &AppState) -> Vec<String> {
+    sqlx::query_scalar(&format!(
+        "SELECT w.address FROM wallets w JOIN wallet_stats s ON s.wallet = w.address AND s.window_days = {RULE_WINDOW}
+         WHERE w.sync_state = 'ready' AND {}", qualifies_sql()
+    )).fetch_all(&state.db).await.unwrap_or_default()
 }
 
 /// Background work: full syncs for new wallets, live polling of followed
@@ -280,12 +311,42 @@ pub fn spawn_workers(state: AppState) {
                  WHERE agents.kind = 'copy' AND agents.status = 'running'",
             ).fetch_all(&s.db).await.unwrap_or_default();
             for (w,) in followed {
-                match poll_new(&s, &w).await {
+                match poll_new(&s, &w, "follow").await {
                     Ok(trades) if !trades.is_empty() => crate::paper::on_leader_trades(&s, &w, &trades).await,
                     Ok(_) => {}
                     Err(e) => tracing::warn!(wallet = %w, "poll failed: {e:#}"),
                 }
             }
+        }
+    });
+
+    // Listen to every wallet that meets the default rule, for the home-screen feed.
+    let s = state.clone();
+    tokio::spawn(async move {
+        let secs = std::env::var("WATCH_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(120u64);
+        if secs == 0 { return; }
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(secs));
+        loop {
+            tick.tick().await;
+            for w in qualifying(&s).await {
+                match poll_new(&s, &w, "watch").await {
+                    // A watched wallet may also lead an agent: let any follower act.
+                    Ok(trades) if !trades.is_empty() => crate::paper::on_leader_trades(&s, &w, &trades).await,
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!(wallet = %w, "watch failed: {e:#}"),
+                }
+            }
+        }
+    });
+
+    // Keep market_trades to a window (default 30 days).
+    let s = state.clone();
+    tokio::spawn(async move {
+        let days = std::env::var("MARKET_TRADES_DAYS").ok().and_then(|v| v.parse().ok()).unwrap_or(30i32);
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(3600));
+        loop {
+            tick.tick().await;
+            let _ = sqlx::query("DELETE FROM market_trades WHERE ts < now() - make_interval(days => $1)").bind(days).execute(&s.db).await;
         }
     });
 
@@ -352,9 +413,28 @@ pub struct BoardQuery {
     rank: Option<String>,
     min_trades: Option<i32>,
     min_win_rate: Option<f64>,
+    /// Minimum return on capital over the window (0.2 = 20%).
+    min_roi: Option<f64>,
+    /// Minimum traded volume over the window, USD.
+    min_volume: Option<f64>,
     q: Option<String>,
     page: Option<i64>,
     per_page: Option<i64>,
+}
+
+/// The rule the public leaderboard uses: a full year of history, at least
+/// 20% return on the capital put to work, over $10k traded, ranked by volume.
+pub const RULE_WINDOW: i32 = 365;
+pub const RULE_MIN_ROI: f64 = 0.2;
+pub const RULE_MIN_VOLUME: f64 = 10_000.0;
+
+pub fn default_rule() -> serde_json::Value {
+    serde_json::json!({ "window": RULE_WINDOW, "full": true, "min_roi": RULE_MIN_ROI, "min_volume": RULE_MIN_VOLUME, "rank": "volume", "min_trades": 0, "min_win_rate": 0.0 })
+}
+
+/// SQL condition on `wallet_stats s` (window RULE_WINDOW) for wallets that meet the default rule.
+pub fn qualifies_sql() -> String {
+    format!("(s.full_history AND s.roi >= {RULE_MIN_ROI} AND s.volume_usd >= {RULE_MIN_VOLUME})")
 }
 
 #[derive(Serialize, sqlx::FromRow)]
@@ -392,7 +472,8 @@ pub struct Paged<T> {
 pub async fn leaderboard(State(state): State<AppState>, Query(q): Query<BoardQuery>) -> ApiResult<Json<Paged<BoardRow>>> {
     let window = q.window.filter(|w| WINDOWS.contains(w)).unwrap_or(180);
     let order = match q.rank.as_deref() {
-        Some("roi") => "s.roi", Some("win_rate") => "s.win_rate", Some("profit_factor") => "s.profit_factor", _ => "s.pnl_usd",
+        Some("roi") => "s.roi", Some("win_rate") => "s.win_rate", Some("profit_factor") => "s.profit_factor",
+        Some("volume") => "s.volume_usd", _ => "s.pnl_usd",
     };
     let per_page = q.per_page.unwrap_or(20).clamp(5, 100);
     let page = q.page.unwrap_or(1).max(1);
@@ -400,17 +481,20 @@ pub async fn leaderboard(State(state): State<AppState>, Query(q): Query<BoardQue
     let search = q.q.as_deref().map(|s| format!("%{}%", s.trim().replace('%', "")));
     let filters = "($2 = false OR s.full_history) AND COALESCE(s.trades, 0) >= $3 AND COALESCE(s.win_rate, 0) >= $4
                    AND ($5::text IS NULL OR w.address ILIKE $5 OR w.label ILIKE $5)
-                   AND (s.wallet IS NOT NULL OR ($3 = 0 AND $4 = 0 AND $2 = false))";
+                   AND ($6::float8 IS NULL OR s.roi >= $6) AND ($7::float8 IS NULL OR s.volume_usd >= $7)
+                   AND (s.wallet IS NOT NULL OR ($3 = 0 AND $4 = 0 AND $2 = false AND $6::float8 IS NULL AND $7::float8 IS NULL))";
     let from = "FROM wallets w LEFT JOIN wallet_stats s ON s.wallet = w.address AND s.window_days = $1";
     let total: i64 = sqlx::query_scalar(&format!("SELECT count(*) {from} WHERE {filters}"))
         .bind(window).bind(full).bind(q.min_trades.unwrap_or(0)).bind(q.min_win_rate.unwrap_or(0.0)).bind(&search)
+        .bind(q.min_roi).bind(q.min_volume)
         .fetch_one(&state.db).await?;
     let items: Vec<BoardRow> = sqlx::query_as(&format!(
         "SELECT w.address, w.label, w.sync_state, w.known_since, s.full_history, s.span_days, s.pnl_usd, s.realized_usd, s.unrealized_usd,
                 s.volume_usd, s.roi, s.trades, s.win_rate, s.max_drawdown_usd, s.profit_factor
-         {from} WHERE {filters} ORDER BY {order} DESC NULLS LAST, w.created_at LIMIT $6 OFFSET $7"
+         {from} WHERE {filters} ORDER BY {order} DESC NULLS LAST, w.created_at LIMIT $8 OFFSET $9"
     ))
     .bind(window).bind(full).bind(q.min_trades.unwrap_or(0)).bind(q.min_win_rate.unwrap_or(0.0)).bind(&search)
+    .bind(q.min_roi).bind(q.min_volume)
     .bind(per_page).bind((page - 1) * per_page)
     .fetch_all(&state.db).await?;
     let excluded_young = if full {

@@ -21,7 +21,9 @@ services:
     environment:
       DATABASE_URL: postgres://agent:agent@db:5432/agent
       PLATFORM_KEYPAIR: /keys/platform.json
-      SOLANA_RPC_URL: ${DOCKER_SOLANA_RPC_URL:-http://host.docker.internal:8899}
+      # Inside the container, localhost is the container: reach the host's validator instead.
+      LOCALNET_RPC_URL: ${DOCKER_LOCALNET_RPC_URL:-http://host.docker.internal:8899}
+      LOCALNET_PUBLIC_RPC_URL: ${LOCALNET_PUBLIC_RPC_URL:-http://127.0.0.1:8899}
     volumes: ["./onchain/keys:/keys:ro"]
     ports: ["8080:8080"]
     depends_on:

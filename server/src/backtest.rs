@@ -108,6 +108,10 @@ pub struct LeaderResult {
 pub struct FillRow {
     pub ts: DateTime<Utc>,
     pub leader: String,
+    /// The leader's own transaction this fill copied, so it can be checked on an explorer.
+    pub leader_signature: String,
+    /// What the leader spent or received in that transaction.
+    pub leader_usd: f64,
     pub side: Side,
     pub mint: String,
     pub usd: f64,
@@ -206,7 +210,7 @@ pub fn simulate(u: &Universe, cfg: &CopyConfig, leaders: &[(String, f64)], stats
                 Side::Buy => buys += 1,
                 Side::Sell => { sells += 1; if f.realized.unwrap_or(0.0) > 0.0 { wins += 1 } }
             }
-            fills.push(FillRow { ts: e.t.ts, leader: f.leader, side: f.side, mint: f.mint, usd: f.usd, price: f.price, realized: f.realized });
+            fills.push(FillRow { ts: e.t.ts, leader: f.leader, leader_signature: e.t.signature.clone(), leader_usd: usd, side: f.side, mint: f.mint, usd: f.usd, price: f.price, realized: f.realized });
         }
     }
     while day <= to.date_naive() {
@@ -271,8 +275,13 @@ pub struct BacktestResult {
     pub candidates: usize,
     /// Leaders chosen at T0 with only past data, then copied forward.
     pub walk_forward: Option<SimResult>,
-    /// The agent's hand-picked leaders over the same period (hindsight).
+    /// Hindsight replay over the same period: the agent's hand-picked leaders, or
+    /// else the wallets that pass its rules today (full-history rule relaxed).
     pub picked: Option<SimResult>,
+    /// "hand" or "today": how the `picked` leaders were chosen.
+    pub picked_by: Option<&'static str>,
+    /// Earliest trade among tracked wallets; a test period that starts before it has nothing to rank.
+    pub data_from: Option<DateTime<Utc>>,
     pub notes: Vec<String>,
 }
 
@@ -292,8 +301,13 @@ pub fn walk_forward(u: &Universe, cfg: &CopyConfig, test_days: i64, now: DateTim
         let stats: HashMap<String, WindowStats> = ranked.into_iter().take(cfg.max_leaders).collect();
         Some(simulate(u, cfg, &weights, &stats, t0, now))
     };
-    let picked = (!cfg.leaders.is_empty()).then(|| {
-        let wallets: Vec<String> = cfg.leaders.iter().map(|l| l.wallet.clone()).collect();
+    let (wallets, picked_by) = if !cfg.leaders.is_empty() {
+        (cfg.leaders.iter().map(|l| l.wallet.clone()).collect::<Vec<_>>(), "hand")
+    } else {
+        let today = u.rank(&CopyConfig { require_full_history: false, ..cfg.clone() }, now);
+        (today.into_iter().take(cfg.max_leaders).map(|(w, _)| w).collect(), "today")
+    };
+    let picked = (!wallets.is_empty()).then(|| {
         let weights = cfg.weights_for(&wallets);
         let stats: HashMap<String, WindowStats> = u.rank(&CopyConfig { require_full_history: false, min_trades: 0, min_win_rate: 0.0, ..cfg.clone() }, now)
             .into_iter().filter(|(w, _)| wallets.contains(w)).collect();
@@ -302,7 +316,8 @@ pub fn walk_forward(u: &Universe, cfg: &CopyConfig, test_days: i64, now: DateTim
     if u.sol.is_empty() {
         notes.push("No SOL price history was available, so the SOL benchmark is missing.".into());
     }
-    BacktestResult { test_days, ranked_at: t0, candidates: u.wallets.len(), walk_forward, picked, notes }
+    let data_from = u.wallets.iter().filter_map(|w| w.trades.first().map(|t| t.ts)).min();
+    BacktestResult { test_days, ranked_at: t0, candidates: u.wallets.len(), walk_forward, picked_by: picked.as_ref().map(|_| picked_by), picked, data_from, notes }
 }
 
 #[cfg(test)]
@@ -350,6 +365,24 @@ mod tests {
         assert!(wf.max_drawdown_pct < 1e-9);
         // Today "lucky" ranks first on 90-day PnL: hindsight would have picked it.
         assert_eq!(u.rank(&cfg, now)[0].0, "lucky");
+        assert_eq!(r.picked_by, Some("today"));
+        assert_eq!(r.picked.as_ref().unwrap().leaders[0].wallet, "lucky");
+        // Every fill points at the leader transaction it copied.
+        let sigs: Vec<&str> = u.wallets[0].trades.iter().map(|t| t.signature.as_str()).collect();
+        assert!(wf.recent_fills.iter().all(|f| f.leader == "good" && sigs.contains(&f.leader_signature.as_str()) && f.leader_usd > 0.0));
+        assert_eq!(r.data_from, u.wallets.iter().map(|w| w.trades[0].ts).min());
+    }
+
+    #[test]
+    fn no_wallet_at_t0_still_replays_todays_wallets() {
+        let now = Utc::now();
+        let u = universe(now);
+        // 300 days ago neither wallet had traded, so nothing can be ranked then.
+        let cfg = CopyConfig { window_days: 90, max_leaders: 1, min_trades: 10, ..Default::default() };
+        let r = walk_forward(&u, &cfg, 300, now);
+        assert!(r.walk_forward.is_none());
+        assert_eq!(r.picked_by, Some("today"));
+        assert!(r.picked.is_some());
     }
 
     #[test]

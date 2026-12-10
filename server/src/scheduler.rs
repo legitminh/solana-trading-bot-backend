@@ -3,6 +3,7 @@
 //! interval. Strategy logic will plug in at `decide`.
 
 use crate::chain::ProgramConfig;
+use crate::networks::Net;
 use crate::crypto::{event_message, open_agent_key};
 use crate::AppState;
 use anyhow::Result;
@@ -25,6 +26,7 @@ struct DueAgent {
     secret_nonce: Vec<u8>,
     vault_address: Option<String>,
     max_usdc_per_trade: i64,
+    network: String,
 }
 
 pub fn spawn(state: AppState) {
@@ -46,7 +48,7 @@ async fn run_due(state: &AppState) -> Result<()> {
          WHERE id IN (
             SELECT id FROM agents WHERE kind = 'dca' AND status = 'running' AND next_run_at <= now()
             ORDER BY next_run_at LIMIT 20 FOR UPDATE SKIP LOCKED)
-         RETURNING id, secret_enc, secret_nonce, vault_address, max_usdc_per_trade",
+         RETURNING id, secret_enc, secret_nonce, vault_address, max_usdc_per_trade, network",
     )
     .bind(LEASE_SECS as f64)
     .fetch_all(&state.db)
@@ -81,16 +83,19 @@ fn decide(spendable_lamports: u64, cap: u64, cfg: &ProgramConfig) -> Decision {
 
 async fn wake(state: &AppState, agent: DueAgent) -> Result<()> {
     let keypair = open_agent_key(&state.cfg.agent_master_key, &agent.secret_enc, &agent.secret_nonce)?;
+    let Ok(net) = state.nets.for_agent(&agent.network) else {
+        return stop(state, &agent.id, &keypair, &format!("{} is not enabled on this server", agent.network)).await;
+    };
     let Some(vault_addr) = agent.vault_address.as_deref().and_then(|a| Pubkey::from_str(a).ok()) else {
         return stop(state, &agent.id, &keypair, "no vault linked").await;
     };
-    let Some(vault) = state.chain.vault(&vault_addr).await? else {
+    let Some(vault) = net.chain.vault(&vault_addr).await? else {
         return stop(state, &agent.id, &keypair, "vault was closed").await;
     };
     if !vault.active {
         return stop(state, &agent.id, &keypair, "paused from the wallet").await;
     }
-    let Some(cfg) = state.chain.program_config().await? else {
+    let Some(cfg) = net.chain.program_config().await? else {
         anyhow::bail!("program config is missing");
     };
     let now = Utc::now().timestamp();
@@ -106,7 +111,7 @@ async fn wake(state: &AppState, agent: DueAgent) -> Result<()> {
         Decision::Wait(at) => reschedule(state, &agent.id, at).await,
         Decision::Buy(usdc) => {
             let lamports = ((usdc as u128 * 1_000_000_000 + cfg.price_usdc_per_sol as u128 - 1) / cfg.price_usdc_per_sol as u128) as i64;
-            match state.chain.trade(&state.cfg.platform, &keypair, &vault_addr, &cfg.usdc_mint, usdc).await {
+            match net.chain.trade(&net.platform, &keypair, &vault_addr, &cfg.usdc_mint, usdc).await {
                 Ok(sig) => {
                     let msg = format!("bought {} USDC for {} SOL", fmt_units(usdc, 6), fmt_units(lamports as u64, 9));
                     record(state, &agent.id, &keypair, "trade", &msg, Some(&sig.to_string()), Some(lamports), Some(usdc as i64)).await?;
@@ -165,17 +170,17 @@ fn fmt_units(amount: u64, decimals: u32) -> String {
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
-/// Keeps the mock swap's price near the real SOL/USD price (devnet/localnet only).
-pub fn spawn_price_feed(state: AppState) {
+/// Keeps a test network's mock swap price near the real SOL/USD price.
+pub fn spawn_price_feed(net: std::sync::Arc<Net>) {
     tokio::spawn(async move {
         let http = reqwest::Client::new();
         let mut tick = tokio::time::interval(Duration::from_secs(600));
         loop {
             tick.tick().await;
             match fetch_sol_price(&http).await {
-                Ok(price) => match state.chain.set_price(&state.cfg.platform, price).await {
-                    Ok(_) => tracing::info!("mock swap price set to {} USDC/SOL", fmt_units(price, 6)),
-                    Err(e) => tracing::warn!("set_price: {e:#}"),
+                Ok(price) => match net.chain.set_price(&net.platform, price).await {
+                    Ok(_) => tracing::info!(network = net.network.as_str(), "mock swap price set to {} USDC/SOL", fmt_units(price, 6)),
+                    Err(e) => tracing::warn!(network = net.network.as_str(), "set_price: {e:#}"),
                 },
                 Err(e) => tracing::warn!("price feed: {e:#}"),
             }

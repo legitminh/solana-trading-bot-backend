@@ -8,6 +8,8 @@ pub enum ApiError {
     BadRequest(String),
     #[error("sign in to continue")]
     Unauthorized,
+    #[error("admins only: sign in with google or github on an admin address")]
+    Forbidden,
     #[error("not found")]
     NotFound,
     #[error("{0}")]
@@ -25,6 +27,7 @@ impl IntoResponse for ApiError {
         let status = match &self {
             ApiError::BadRequest(_) => StatusCode::BAD_REQUEST,
             ApiError::Unauthorized => StatusCode::UNAUTHORIZED,
+            ApiError::Forbidden => StatusCode::FORBIDDEN,
             ApiError::NotFound => StatusCode::NOT_FOUND,
             ApiError::Conflict(_) => StatusCode::CONFLICT,
             ApiError::Internal(e) => {

@@ -2,6 +2,7 @@ use crate::auth::AuthUser;
 use crate::chain::VaultState;
 use crate::crypto::{event_message, new_agent_key};
 use crate::error::{ApiError, ApiResult};
+use crate::networks::Network;
 use crate::AppState;
 use axum::extract::{Path, State};
 use axum::Json;
@@ -28,6 +29,8 @@ pub struct AgentRow {
     pub kind: String,
     pub copy_config: Option<serde_json::Value>,
     pub paper_started_at: Option<DateTime<Utc>>,
+    /// "paper", "localnet", "devnet" or "mainnet".
+    pub network: String,
 }
 
 #[derive(Serialize)]
@@ -40,7 +43,7 @@ pub struct AgentView {
 }
 
 const AGENT_COLUMNS: &str =
-    "id, name, pubkey, status, interval_secs, max_usdc_per_trade, owner_wallet, vault_address, next_run_at, created_at, kind, copy_config, paper_started_at";
+    "id, name, pubkey, status, interval_secs, max_usdc_per_trade, owner_wallet, vault_address, next_run_at, created_at, kind, copy_config, paper_started_at, network";
 
 pub async fn load_owned(state: &AppState, user: Uuid, id: Uuid) -> ApiResult<AgentRow> {
     sqlx::query_as(&format!("SELECT {AGENT_COLUMNS} FROM agents WHERE id = $1 AND user_id = $2"))
@@ -52,11 +55,12 @@ pub async fn load_owned(state: &AppState, user: Uuid, id: Uuid) -> ApiResult<Age
 }
 
 async fn view(state: &AppState, agent: AgentRow) -> AgentView {
-    let (vault, vault_error) = match agent.vault_address.as_deref().map(Pubkey::from_str) {
-        Some(Ok(addr)) => match state.chain.vault(&addr).await {
+    let (vault, vault_error) = match (agent.vault_address.as_deref().map(Pubkey::from_str), state.nets.for_agent(&agent.network)) {
+        (Some(Ok(addr)), Ok(net)) => match net.chain.vault(&addr).await {
             Ok(v) => (v, None),
             Err(e) => (None, Some(format!("{e:#}"))),
         },
+        (Some(Ok(_)), Err(e)) => (None, Some(e.to_string())),
         _ => (None, None),
     };
     AgentView { agent, vault, vault_error }
@@ -90,6 +94,9 @@ pub struct CreateAgent {
     name: String,
     #[serde(default)]
     kind: Option<String>,
+    /// Vault agents only: the chain network the vault lives on. Defaults to the server's default network.
+    #[serde(default)]
+    network: Option<String>,
 }
 
 pub async fn create(State(state): State<AppState>, AuthUser(user): AuthUser, Json(body): Json<CreateAgent>) -> ApiResult<Json<AgentView>> {
@@ -101,6 +108,20 @@ pub async fn create(State(state): State<AppState>, AuthUser(user): AuthUser, Jso
     if !["dca", "copy"].contains(&kind) {
         return Err(ApiError::BadRequest("kind is dca or copy".into()));
     }
+    // Copy agents start on paper and are promoted later; vault agents live on a chain.
+    let network = if kind == "copy" {
+        Network::Paper
+    } else {
+        let n = match body.network.as_deref() {
+            Some(s) => Network::parse(s).ok_or_else(|| ApiError::BadRequest(format!("unknown network {s}")))?,
+            None => state.nets.default.ok_or_else(|| ApiError::BadRequest("no chain network is enabled on this server".into()))?,
+        };
+        state.nets.for_agent(n.as_str())?;
+        if n.real_money() {
+            return Err(ApiError::BadRequest("mainnet vaults are not available yet".into()));
+        }
+        n
+    };
     let key = new_agent_key(&state.cfg.agent_master_key)?;
 
     let mut tx = state.db.begin().await?;
@@ -111,7 +132,7 @@ pub async fn create(State(state): State<AppState>, AuthUser(user): AuthUser, Jso
         return Err(ApiError::Conflict(format!("you can have up to {} agents; delete one first", state.cfg.max_agents_per_user)));
     }
     let agent: AgentRow = sqlx::query_as(&format!(
-        "INSERT INTO agents (id, user_id, name, pubkey, secret_enc, secret_nonce, kind, copy_config) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING {AGENT_COLUMNS}"
+        "INSERT INTO agents (id, user_id, name, pubkey, secret_enc, secret_nonce, kind, copy_config, network) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING {AGENT_COLUMNS}"
     ))
     .bind(Uuid::new_v4())
     .bind(user)
@@ -121,6 +142,7 @@ pub async fn create(State(state): State<AppState>, AuthUser(user): AuthUser, Jso
     .bind(&key.nonce)
     .bind(kind)
     .bind((kind == "copy").then(|| serde_json::to_value(crate::copytrade::CopyConfig::default()).unwrap()))
+    .bind(network.as_str())
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -150,7 +172,8 @@ pub async fn rename(State(state): State<AppState>, AuthUser(user): AuthUser, Pat
 pub async fn delete(State(state): State<AppState>, AuthUser(user): AuthUser, Path(id): Path<Uuid>) -> ApiResult<Json<serde_json::Value>> {
     let agent = load_owned(&state, user, id).await?;
     if let Some(addr) = agent.vault_address.as_deref().and_then(|a| Pubkey::from_str(a).ok()) {
-        if state.chain.vault(&addr).await.map_err(ApiError::Internal)?.is_some() {
+        let net = state.nets.for_agent(&agent.network)?;
+        if net.chain.vault(&addr).await.map_err(ApiError::Internal)?.is_some() {
             return Err(ApiError::Conflict("close this agent's vault first so its funds return to your wallet".into()));
         }
     }
@@ -171,13 +194,14 @@ pub async fn sync(State(state): State<AppState>, AuthUser(user): AuthUser, Path(
     if agent.kind != "dca" {
         return Err(ApiError::BadRequest("copy agents have no vault yet".into()));
     }
+    let net = state.nets.for_agent(&agent.network)?;
     let agent_key = Pubkey::from_str(&agent.pubkey).map_err(|e| ApiError::Internal(e.into()))?;
     let owner = match body.owner_wallet.as_deref().or(agent.owner_wallet.as_deref()) {
         Some(w) => Pubkey::from_str(w).map_err(|_| ApiError::BadRequest("wallet address is not valid".into()))?,
         None => return Err(ApiError::BadRequest("connect a wallet and create a vault first".into())),
     };
-    let address = state.chain.vault_pda(&owner, &agent_key);
-    let vault = state.chain.vault(&address).await.map_err(ApiError::Internal)?;
+    let address = net.chain.vault_pda(&owner, &agent_key);
+    let vault = net.chain.vault(&address).await.map_err(ApiError::Internal)?;
 
     let updated: AgentRow = match &vault {
         None => sqlx::query_as(&format!(

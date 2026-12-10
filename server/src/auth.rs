@@ -14,6 +14,46 @@ const SESSION_DAYS: i64 = 30;
 
 pub struct AuthUser(pub Uuid);
 
+/// A signed-in admin: an address in ADMIN_EMAILS, proven by a Google or GitHub
+/// sign-in in this session. Password sessions never count, because sign-up does
+/// not verify email addresses.
+pub struct AdminUser(pub Uuid);
+
+struct SessionInfo {
+    user: Uuid,
+    email: String,
+    method: String,
+}
+
+async fn session_info(state: &AppState, token: &str) -> ApiResult<Option<SessionInfo>> {
+    let row: Option<(Uuid, String, String)> = sqlx::query_as(
+        "SELECT u.id, u.email, s.method FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = $1 AND s.expires_at > now()",
+    ).bind(hash_token(token)).fetch_optional(&state.db).await?;
+    Ok(row.map(|(user, email, method)| SessionInfo { user, email, method }))
+}
+
+async fn is_admin(state: &AppState, info: &SessionInfo) -> ApiResult<bool> {
+    if info.method == "password" || !state.cfg.admin_emails.iter().any(|a| a == &info.email) {
+        return Ok(false);
+    }
+    // The verified address came from the provider when this identity was linked.
+    Ok(sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM user_identities WHERE user_id = $1 AND provider = $2 AND email = $3)")
+        .bind(info.user).bind(&info.method).bind(&info.email).fetch_one(&state.db).await?)
+}
+
+impl FromRequestParts<AppState> for AdminUser {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
+        let token = bearer(&parts.headers).ok_or(ApiError::Unauthorized)?;
+        let info = session_info(state, token).await?.ok_or(ApiError::Unauthorized)?;
+        if !is_admin(state, &info).await? {
+            return Err(ApiError::Forbidden);
+        }
+        Ok(AdminUser(info.user))
+    }
+}
+
 fn bearer(headers: &HeaderMap) -> Option<&str> {
     headers.get(axum::http::header::AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer ")
 }
@@ -61,19 +101,20 @@ pub fn normalize_email(email: &str) -> ApiResult<String> {
 }
 
 /// Creates a session and returns its bearer token (only its hash is stored).
-pub async fn create_session(state: &AppState, user_id: Uuid) -> ApiResult<String> {
+pub async fn create_session(state: &AppState, user_id: Uuid, method: &str) -> ApiResult<String> {
     let token = random_token();
-    sqlx::query("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES ($1, $2, now() + make_interval(days => $3))")
+    sqlx::query("INSERT INTO sessions (token_hash, user_id, expires_at, method) VALUES ($1, $2, now() + make_interval(days => $3), $4)")
         .bind(hash_token(&token))
         .bind(user_id)
         .bind(SESSION_DAYS as i32)
+        .bind(method)
         .execute(&state.db)
         .await?;
     Ok(token)
 }
 
 async fn start_session(state: &AppState, user: Me) -> ApiResult<Json<Session>> {
-    let token = create_session(state, user.id).await?;
+    let token = create_session(state, user.id, "password").await?;
     Ok(Json(Session { token, user }))
 }
 
@@ -135,7 +176,18 @@ pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> ApiRes
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
-pub async fn me(State(state): State<AppState>, AuthUser(id): AuthUser) -> ApiResult<Json<Me>> {
-    let me: Me = sqlx::query_as("SELECT id, email FROM users WHERE id = $1").bind(id).fetch_one(&state.db).await?;
-    Ok(Json(me))
+#[derive(Serialize)]
+pub struct MeView {
+    #[serde(flatten)]
+    me: Me,
+    is_admin: bool,
+    signed_in_with: String,
 }
+
+pub async fn me(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Json<MeView>> {
+    let token = bearer(&headers).ok_or(ApiError::Unauthorized)?;
+    let info = session_info(&state, token).await?.ok_or(ApiError::Unauthorized)?;
+    let is_admin = is_admin(&state, &info).await?;
+    Ok(Json(MeView { me: Me { id: info.user, email: info.email }, is_admin, signed_in_with: info.method }))
+}
+

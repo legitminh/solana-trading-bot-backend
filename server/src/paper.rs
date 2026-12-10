@@ -447,11 +447,12 @@ async fn snapshot(state: &AppState, id: Uuid) -> Result<()> {
     let starting = cfg.and_then(|c| serde_json::from_value::<CopyConfig>(c).ok()).map_or(0.0, |c| c.starting_usd);
     let mut mints: Vec<String> = book.lanes.values().flat_map(|l| l.positions.keys().cloned()).collect();
     mints.push(market::WSOL.into());
+    drop(conn); // never hold a pool connection across a network call
     let prices = market::current_prices(&state.http, &mints).await;
     let equity = book.equity(&|m| prices.get(m).copied());
     let bench = match (sol_start, prices.get(market::WSOL)) { (Some(a), Some(b)) if a > 0.0 => starting * b / a, _ => starting };
     sqlx::query("INSERT INTO paper_equity (agent_id, ts, equity_usd, cash_usd, benchmark_usd) VALUES ($1, now(), $2, $3, $4) ON CONFLICT DO NOTHING")
-        .bind(id).bind(equity).bind(book.cash()).bind(bench).execute(&mut *conn).await?;
+        .bind(id).bind(equity).bind(book.cash()).bind(bench).execute(&state.db).await?;
     Ok(())
 }
 
@@ -477,12 +478,29 @@ pub struct PositionView {
     value_usd: Option<f64>,
 }
 
+/// A running or stopped paper agent's value now and its starting balance.
+pub async fn value(state: &AppState, id: Uuid) -> Result<Option<(f64, f64)>> {
+    let mut conn = state.db.acquire().await?;
+    let cfg: Option<serde_json::Value> = sqlx::query_scalar("SELECT copy_config FROM agents WHERE id = $1").bind(id).fetch_one(&mut *conn).await?;
+    let Some(cfg) = cfg.and_then(|c| serde_json::from_value::<CopyConfig>(c).ok()) else { return Ok(None) };
+    let book = load_book(&mut conn, id).await?;
+    if book.lanes.is_empty() {
+        return Ok(None);
+    }
+    drop(conn);
+    let mints: Vec<String> = book.lanes.values().flat_map(|l| l.positions.keys().cloned()).collect();
+    let prices = market::current_prices(&state.http, &mints).await;
+    Ok(Some((book.equity(&|m| prices.get(m).copied()), cfg.starting_usd)))
+}
+
 pub async fn summary(State(state): State<AppState>, AuthUser(user): AuthUser, Path(id): Path<Uuid>) -> ApiResult<Json<serde_json::Value>> {
     let (cfg, status, started) = copy_agent(&state, user, id).await?;
     let mut conn = state.db.acquire().await?;
     let book = load_book(&mut conn, id).await?;
+    drop(conn);
     let mints: Vec<String> = book.lanes.values().flat_map(|l| l.positions.keys().cloned()).collect();
     let prices = market::current_prices(&state.http, &mints).await;
+    let mut conn = state.db.acquire().await?;
     let positions: Vec<PositionView> = book.lanes.iter().flat_map(|(leader, l)| l.positions.iter().map(|(m, p)| PositionView {
         leader: leader.clone(), mint: m.clone(), amount: p.amount, cost_usd: p.cost, value_usd: prices.get(m).map(|x| x * p.amount),
     })).collect();

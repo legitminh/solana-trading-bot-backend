@@ -189,7 +189,7 @@ async fn finish(state: &AppState, provider: &str, q: CallbackQuery) -> ApiResult
     let access_token = exchange_code(&http, p, &state.oauth.redirect_uri(p), &code, &verifier).await?;
     let profile = fetch_profile(&http, p, &access_token).await?;
     let user_id = find_or_create_user(state, p, profile).await?;
-    create_session(state, user_id).await
+    create_session(state, user_id, p.name()).await
 }
 
 async fn exchange_code(http: &reqwest::Client, p: &Provider, redirect_uri: &str, code: &str, verifier: &str) -> ApiResult<String> {
@@ -270,7 +270,18 @@ async fn find_or_create_user(state: &AppState, p: &Provider, profile: Profile) -
 
     let mut tx = state.db.begin().await?;
     let user_id: Uuid = match sqlx::query_scalar::<_, Uuid>("SELECT id FROM users WHERE email = $1 FOR UPDATE").bind(&email).fetch_optional(&mut *tx).await? {
-        Some(id) => id,
+        Some(id) => {
+            // The account was made with a password but its email was never verified, so
+            // whoever set that password may not own the address. Now that the owner has
+            // proven it, the password and every existing session stop working.
+            let first_identity: bool = sqlx::query_scalar("SELECT NOT EXISTS (SELECT 1 FROM user_identities WHERE user_id = $1)")
+                .bind(id).fetch_one(&mut *tx).await?;
+            if first_identity {
+                sqlx::query("UPDATE users SET password_hash = NULL WHERE id = $1").bind(id).execute(&mut *tx).await?;
+                sqlx::query("DELETE FROM sessions WHERE user_id = $1").bind(id).execute(&mut *tx).await?;
+            }
+            id
+        }
         None => {
             let id = Uuid::new_v4();
             sqlx::query("INSERT INTO users (id, email, password_hash) VALUES ($1, $2, NULL)").bind(id).bind(&email).execute(&mut *tx).await?;

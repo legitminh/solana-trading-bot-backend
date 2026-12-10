@@ -9,6 +9,7 @@ use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, NaiveDate, Utc};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 pub const WSOL: &str = "So11111111111111111111111111111111111111112";
@@ -104,15 +105,25 @@ pub struct Page {
 }
 
 pub enum HistorySource {
-    Helius { base: String, key: String },
+    /// `base` serves the Enhanced Transactions API; `rpc` is Helius's JSON-RPC endpoint.
+    Helius { base: String, key: String, rpc: String },
     Rpc { url: String },
 }
+
+/// Requests made to the history source since start, for the admin page's cost view.
+/// Helius bills the Enhanced Transactions API at ~100 credits a call and plain RPC at ~1.
+pub static ENHANCED_CALLS: AtomicU64 = AtomicU64::new(0);
+pub static RPC_CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// Jupiter's v6 aggregator: most Solana swaps route through it.
+pub const JUPITER_V6: &str = "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4";
 
 impl HistorySource {
     pub fn from_env() -> Self {
         match std::env::var("HELIUS_API_KEY").ok().filter(|k| !k.trim().is_empty()) {
             Some(key) => HistorySource::Helius {
-                base: std::env::var("HELIUS_API_URL").unwrap_or_else(|_| "https://api.helius.xyz".into()).trim_end_matches('/').to_string(),
+                base: std::env::var("HELIUS_API_URL").unwrap_or_else(|_| "https://api-mainnet.helius-rpc.com".into()).trim_end_matches('/').to_string(),
+                rpc: std::env::var("HELIUS_RPC_URL").unwrap_or_else(|_| format!("https://mainnet.helius-rpc.com/?api-key={key}")),
                 key,
             },
             // Leaders trade on mainnet, whatever cluster the vaults use.
@@ -128,15 +139,61 @@ impl HistorySource {
     /// and no older than `since`.
     pub async fn page(&self, http: &reqwest::Client, wallet: &str, before: Option<&str>, since: Option<DateTime<Utc>>) -> Result<Page> {
         match self {
-            HistorySource::Helius { base, key } => helius_page(http, base, key, wallet, before, since).await,
+            HistorySource::Helius { base, key, .. } => helius_page(http, base, key, wallet, before, since).await,
             HistorySource::Rpc { url } => rpc_page(http, url, wallet, before, since).await,
+        }
+    }
+
+    /// Newest signature of any kind for an address: a cheap "anything new?" check.
+    pub async fn latest_signature(&self, http: &reqwest::Client, address: &str) -> Result<Option<String>> {
+        let url = match self { HistorySource::Helius { rpc, .. } => rpc, HistorySource::Rpc { url } => url };
+        let v = rpc_call(http, url, "getSignaturesForAddress", serde_json::json!([address, { "limit": 1 }])).await?;
+        Ok(v.as_array().and_then(|a| a.first()).and_then(|s| s["signature"].as_str()).map(str::to_string))
+    }
+
+    /// The newest swaps through a program, each with its trader (the fee payer).
+    /// Helius returns up to 100 parsed swaps in one call; plain RPC samples `rpc_sample`.
+    pub async fn program_swaps(&self, http: &reqwest::Client, program: &str, rpc_sample: usize) -> Result<(usize, Vec<(String, TxDelta)>)> {
+        match self {
+            // Listing a program this busy with a type filter times out, so: the newest 100
+            // signatures over RPC (~1 credit), then one batch parse (~100 credits).
+            HistorySource::Helius { base, key, rpc } => {
+                let sigs = rpc_call(http, rpc, "getSignaturesForAddress", serde_json::json!([program, { "limit": 100 }])).await
+                    .context("helius program signatures")?;
+                let sigs: Vec<String> = sigs.as_array().into_iter().flatten()
+                    .filter(|s| s["err"].is_null())
+                    .filter_map(|s| s["signature"].as_str().map(str::to_string))
+                    .collect();
+                if sigs.is_empty() {
+                    return Ok((0, vec![]));
+                }
+                let parsed = helius_parse(http, base, key, &sigs).await.context("helius parse")?;
+                let out = parsed.iter().filter_map(|t| {
+                    let trader = t["feePayer"].as_str()?.to_string();
+                    helius_delta(t, &trader).map(|d| (trader, d))
+                }).collect();
+                Ok((parsed.len(), out))
+            }
+            HistorySource::Rpc { url } => {
+                let sigs = rpc_call(http, url, "getSignaturesForAddress", serde_json::json!([program, { "limit": rpc_sample }])).await?;
+                let sigs = sigs.as_array().cloned().unwrap_or_default();
+                let mut out = Vec::new();
+                for s in sigs.iter().filter(|s| s["err"].is_null()) {
+                    let Some(sig) = s["signature"].as_str() else { continue };
+                    let tx = rpc_call(http, url, "getTransaction", serde_json::json!([sig, { "encoding": "jsonParsed", "maxSupportedTransactionVersion": 0 }])).await?;
+                    let keys = &tx["transaction"]["message"]["accountKeys"];
+                    let Some(trader) = keys[0]["pubkey"].as_str().or(keys[0].as_str()).map(str::to_string) else { continue };
+                    if let Some(d) = rpc_delta(&tx, sig, &trader) { out.push((trader, d)); }
+                }
+                Ok((sigs.len(), out))
+            }
         }
     }
 
     /// Whether the wallet has any transaction at or before `at` (proves its age).
     pub async fn active_before(&self, http: &reqwest::Client, wallet: &str, at: DateTime<Utc>) -> Result<bool> {
         match self {
-            HistorySource::Helius { base, key } => {
+            HistorySource::Helius { base, key, .. } => {
                 let url = format!("{base}/v0/addresses/{wallet}/transactions?api-key={key}&limit=1&lte-time={}", at.timestamp());
                 let v: Value = get_json(http, &url).await?;
                 Ok(v.as_array().is_some_and(|a| !a.is_empty()))
@@ -147,18 +204,39 @@ impl HistorySource {
     }
 }
 
+/// Drops the URL from a request error: Helius URLs carry the API key, and these
+/// errors reach logs, the database and the admin page.
+fn redact(e: reqwest::Error) -> anyhow::Error {
+    anyhow!(e.without_url())
+}
+
 async fn get_json(http: &reqwest::Client, url: &str) -> Result<Value> {
+    if url.contains("/v0/") {
+        ENHANCED_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
     let mut wait = 500;
     for attempt in 0..5 {
-        let res = http.get(url).timeout(Duration::from_secs(30)).send().await?;
+        let res = http.get(url).timeout(Duration::from_secs(30)).send().await.map_err(redact)?;
         if res.status().as_u16() == 429 && attempt < 4 {
             tokio::time::sleep(Duration::from_millis(wait)).await;
             wait *= 2;
             continue;
         }
-        return Ok(res.error_for_status()?.json().await?);
+        return res.error_for_status().map_err(redact)?.json().await.map_err(redact);
     }
     unreachable!()
+}
+
+/// Helius parses up to 100 transactions by signature in one call.
+async fn helius_parse(http: &reqwest::Client, base: &str, key: &str, signatures: &[String]) -> Result<Vec<Value>> {
+    ENHANCED_CALLS.fetch_add(1, Ordering::Relaxed);
+    let res = http
+        .post(format!("{base}/v0/transactions?api-key={key}"))
+        .json(&serde_json::json!({ "transactions": signatures }))
+        .timeout(Duration::from_secs(30))
+        .send().await.map_err(redact)?;
+    let v: Value = res.error_for_status().map_err(redact)?.json().await.map_err(redact)?;
+    Ok(v.as_array().cloned().unwrap_or_default())
 }
 
 async fn helius_page(http: &reqwest::Client, base: &str, key: &str, wallet: &str, before: Option<&str>, since: Option<DateTime<Utc>>) -> Result<Page> {
@@ -197,16 +275,17 @@ fn helius_delta(tx: &Value, wallet: &str) -> Option<TxDelta> {
 }
 
 async fn rpc_call(http: &reqwest::Client, url: &str, method: &str, params: Value) -> Result<Value> {
+    RPC_CALLS.fetch_add(1, Ordering::Relaxed);
     let body = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
     let mut wait = 500;
     for attempt in 0..5 {
-        let res = http.post(url).json(&body).timeout(Duration::from_secs(30)).send().await?;
+        let res = http.post(url).json(&body).timeout(Duration::from_secs(30)).send().await.map_err(redact)?;
         if res.status().as_u16() == 429 && attempt < 4 {
             tokio::time::sleep(Duration::from_millis(wait)).await;
             wait *= 2;
             continue;
         }
-        let v: Value = res.error_for_status()?.json().await?;
+        let v: Value = res.error_for_status().map_err(redact)?.json().await.map_err(redact)?;
         if let Some(e) = v.get("error") { return Err(anyhow!("{method}: {e}")); }
         return Ok(v["result"].clone());
     }
