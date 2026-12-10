@@ -9,3 +9,4 @@ onchain/.anchor
 .DS_Store
 onchain/tests-litesvm/target
 onchain/test-programs/*/target
+onchain/target/deploy-v3
