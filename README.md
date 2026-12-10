@@ -31,7 +31,11 @@ A second agent kind, `copy`, follows wallets with strong records. It runs with s
 - **Backtest** (`backtest.rs`): walk-forward. It ranks with data up to a past date, copies forward to today, and compares with holding SOL.
 - **Paper trading** (`paper.rs`): the poller finds leaders' new swaps, decides through the same code the backtest uses, fills at live Jupiter prices, and writes every decision (including skips) to a hash-chained ledger signed by the agent's key. See [docs/PROOF.md](docs/PROOF.md); `scripts/verify-ledger.mjs` checks an export offline.
 
-Not built yet: live mainnet copy execution (a Jupiter route in the vault program) and automatic discovery of new wallets. Users add wallets to track.
+- **Graduation** (`paper.rs` `promote`, `live.rs`): one agent moves paper → devnet → mainnet while stopped. On a chain the owner first creates a vault for the agent and funds it with USDC; on test networks the owner can buy test USDC with SOL (`buy_test_usdc`). The book restarts from the vault's USDC; rules, backtests and the ledger carry over, and a `promote` entry records the move. Mainnet needs `confirm_real_money`.
+- **Live fills**: on a chain, each signal is decided exactly as on paper, then `live::execute` swaps in the vault: `swap_mock` at the live Jupiter price on test networks, a Jupiter route wrapped in `swap_jupiter` on mainnet. The vault's own limits (on, interval, cap, cash) are checked first, so a refused trade is logged as a skip with its reason. The book records the amounts that actually moved, and the ledger entry names the agent's transaction (`tx_signature`). Ledger entries are version 2: their hash also covers the network and that transaction.
+- **Timed USDC buys on mainnet** convert vault SOL through Jupiter (`wrap_sol` + `swap_jupiter`), capped at the config's SOL price.
+
+Not built yet: automatic discovery of new wallets (users add wallets to track), and a mainnet-fork test of `swap_jupiter` with real Jupiter routes (needs [surfpool](https://github.com/txtx/surfpool)).
 
 ## Run it locally
 
@@ -57,6 +61,13 @@ cargo test --manifest-path onchain/tests-litesvm/Cargo.toml
 # The backend's instruction builders against a running validator with the program loaded:
 VAULT_TEST_RPC=http://127.0.0.1:8899 VAULT_TEST_ADMIN=onchain/keys/platform.json \
   cargo test --manifest-path server/Cargo.toml -- --ignored
+```
+
+End to end on a test network (a throwaway user in the local Postgres: create, fund a vault, promote, start, then a leader buy and sell):
+
+```sh
+VAULT_TEST_RPC=http://127.0.0.1:8899 cargo test --manifest-path server/Cargo.toml live_copy -- --ignored
+cargo test --manifest-path server/Cargo.toml live_route -- --ignored   # read-only: a live Jupiter route for a vault
 ```
 
 The LiteSVM tests load the built program and put a fake Jupiter (`onchain/test-programs/fake_jupiter`) at Jupiter's address. It plays honest and hostile routes: overspending, underpaying, paying from the wrong account, touching another vault account, a different program, someone else's key. Every hostile route must fail and leave the vault unchanged.
@@ -99,6 +110,7 @@ In Phantom: Settings → Developer settings → Testnet mode → Solana Devnet.
 | POST, GET | `/api/agents/:id/backtest` | run / latest walk-forward backtest |
 | GET, POST | `/api/agents/:id/paper`, `…/paper/start`, `…/paper/stop`, `…/paper/reset` | paper trading |
 | GET | `/api/agents/:id/ledger?page=`, `…/ledger/verify`, `…/ledger/export` | the signed ledger |
+| POST | `/api/agents/:id/promote` | `{network, owner_wallet?, confirm_real_money?}`: move a stopped copy agent to paper or a funded vault's network |
 
 ## Moving to AWS
 

@@ -127,6 +127,35 @@ pub mod agent_vault {
         Ok(())
     }
 
+    /// Test networks, signed by the owner: pays `lamports` of the owner's own SOL
+    /// to the config and mints mock USDC into the vault at the config price, so a
+    /// test vault can hold cash for copy trading. Mainnet vaults take real USDC.
+    pub fn buy_test_usdc(ctx: Context<BuyTestUsdc>, lamports: u64) -> Result<()> {
+        let config = &ctx.accounts.config;
+        require!(config.mock, VaultError::SwapRouteNotImplemented);
+        require!(lamports > 0, VaultError::ZeroAmount);
+        let usdc_amount = u64::try_from((lamports as u128) * (config.price_usdc_per_sol as u128) / LAMPORTS_PER_SOL).map_err(|_| VaultError::MathOverflow)?;
+        require!(usdc_amount > 0, VaultError::ZeroAmount);
+        system_program::transfer(
+            CpiContext::new(ctx.accounts.system_program.to_account_info(), system_program::Transfer {
+                from: ctx.accounts.owner.to_account_info(),
+                to: ctx.accounts.config.to_account_info(),
+            }),
+            lamports,
+        )?;
+        let config_bump = [config.bump];
+        token::mint_to(
+            CpiContext::new_with_signer(ctx.accounts.token_program.to_account_info(), MintTo {
+                mint: ctx.accounts.usdc_mint.to_account_info(),
+                to: ctx.accounts.vault_usdc.to_account_info(),
+                authority: ctx.accounts.config.to_account_info(),
+            }, &[&[CONFIG_SEED, &config_bump]]),
+            usdc_amount,
+        )?;
+        emit!(TestUsdcBought { vault: ctx.accounts.vault.key(), lamports, usdc_amount });
+        Ok(())
+    }
+
     /// Owner sets the interval, per-trade cap and whether the agent may trade.
     pub fn configure(ctx: Context<OwnerVault>, interval_secs: u64, max_usdc_per_trade: u64, active: bool) -> Result<()> {
         validate_limits(interval_secs, max_usdc_per_trade)?;
@@ -555,6 +584,22 @@ pub struct Deposit<'info> {
 }
 
 #[derive(Accounts)]
+pub struct BuyTestUsdc<'info> {
+    #[account(mut)]
+    pub owner: Signer<'info>,
+    #[account(seeds = [VAULT_SEED, owner.key().as_ref(), vault.agent.as_ref()], bump = vault.bump, has_one = owner)]
+    pub vault: Account<'info, Vault>,
+    #[account(mut, seeds = [CONFIG_SEED], bump = config.bump)]
+    pub config: Account<'info, Config>,
+    #[account(mut, address = config.usdc_mint)]
+    pub usdc_mint: Account<'info, Mint>,
+    #[account(mut, associated_token::mint = usdc_mint, associated_token::authority = vault)]
+    pub vault_usdc: Account<'info, TokenAccount>,
+    pub token_program: Program<'info, Token>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
 pub struct OwnerVault<'info> {
     #[account(mut)]
     pub owner: Signer<'info>,
@@ -694,6 +739,8 @@ pub struct Swapped { pub vault: Pubkey, pub input_mint: Pubkey, pub output_mint:
 pub struct TokenWithdrawn { pub vault: Pubkey, pub mint: Pubkey, pub amount: u64, pub closed: bool }
 #[event]
 pub struct PausedSet { pub paused: bool }
+#[event]
+pub struct TestUsdcBought { pub vault: Pubkey, pub lamports: u64, pub usdc_amount: u64 }
 #[event]
 pub struct VaultClosed { pub vault: Pubkey, pub usdc_returned: u64 }
 

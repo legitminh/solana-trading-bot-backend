@@ -340,6 +340,44 @@ impl Book {
             Decision::Skip { .. } => None,
         }
     }
+
+    /// Records a fill whose amounts came from a real swap: `tokens` bought for
+    /// `usd` spent, or sold for `usd` received, with `fee_usd` of that already
+    /// counted in. Same accounting as `apply` (cost basis, realized PnL, reserve).
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_actual(&mut self, cfg: &CopyConfig, leader: &str, mint: &str, side: Side, tokens: f64, usd: f64, fee_usd: f64) -> Option<Fill> {
+        if !(tokens > 0.0 && usd >= 0.0) {
+            return None;
+        }
+        let lane = self.lanes.get_mut(leader)?;
+        let price = usd / tokens;
+        self.fees += fee_usd;
+        match side {
+            Side::Buy => {
+                lane.cash -= usd;
+                let p = lane.positions.entry(mint.to_string()).or_default();
+                p.amount += tokens;
+                p.cost += usd;
+                Some(Fill { side, leader: leader.into(), mint: mint.into(), token_amount: tokens, usd, fee_usd, price, realized: None })
+            }
+            Side::Sell => {
+                let p = lane.positions.get_mut(mint)?;
+                let sold = tokens.min(p.amount);
+                let basis = if p.amount > 0.0 { p.cost * sold / p.amount } else { 0.0 };
+                p.amount -= sold;
+                p.cost -= basis;
+                if p.amount <= 1e-12 {
+                    lane.positions.remove(mint);
+                }
+                lane.cash += usd;
+                if !cfg.compound && lane.cash > lane.budget {
+                    self.reserve += lane.cash - lane.budget;
+                    lane.cash = lane.budget;
+                }
+                Some(Fill { side, leader: leader.into(), mint: mint.into(), token_amount: sold, usd, fee_usd, price, realized: Some(usd - basis) })
+            }
+        }
+    }
 }
 
 /// Median of the leader's trade sizes, for scripts that size by conviction.
@@ -408,6 +446,26 @@ mod tests {
         assert!((by_rank[0].1 - 0.5).abs() < 1e-9 && (by_rank[2].1 - 1.0 / 6.0).abs() < 1e-9);
         let custom = CopyConfig { weighting: Weighting::Custom, leaders: vec![LeaderPick { wallet: "a".into(), weight: 3.0 }, LeaderPick { wallet: "b".into(), weight: 1.0 }], ..Default::default() };
         assert!((custom.weights_for(&ws[..2])[0].1 - 0.75).abs() < 1e-9);
+    }
+
+    #[test]
+    fn real_swap_amounts_update_the_book_like_paper_fills() {
+        let cfg = CopyConfig { compound: false, ..Default::default() };
+        let mut book = Book::new(100.0, &[("L".into(), 1.0)]);
+        // Spent $1.00 (fee $0.003 inside it) for 40 tokens.
+        let buy = book.apply_actual(&cfg, "L", "M", Side::Buy, 40.0, 1.0, 0.003).unwrap();
+        assert_eq!((buy.price, book.lanes["L"].cash), (0.025, 99.0));
+        // Half sold for $1.50: realized $1.00; the $0.50 above the budget goes to the reserve.
+        let sell = book.apply_actual(&cfg, "L", "M", Side::Sell, 20.0, 1.5, 0.0045).unwrap();
+        assert!((sell.realized.unwrap() - 1.0).abs() < 1e-9);
+        assert_eq!(book.lanes["L"].positions["M"].amount, 20.0);
+        assert!((book.cash() - 100.5).abs() < 1e-9 && (book.reserve - 0.5).abs() < 1e-9);
+        // Selling more than the lane holds sells what it holds.
+        let rest = book.apply_actual(&cfg, "L", "M", Side::Sell, 25.0, 2.0, 0.0).unwrap();
+        assert_eq!(rest.token_amount, 20.0);
+        assert!(!book.lanes["L"].positions.contains_key("M"));
+        assert!((book.reserve - 2.5).abs() < 1e-9 && book.lanes["L"].cash == 100.0);
+        assert!(book.apply_actual(&cfg, "nobody", "M", Side::Buy, 1.0, 1.0, 0.0).is_none());
     }
 
     #[test]

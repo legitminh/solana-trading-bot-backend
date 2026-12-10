@@ -56,7 +56,7 @@ pub struct ProgramConfig {
     pub paused: bool,
 }
 
-fn discriminator(namespace: &str, name: &str) -> [u8; 8] {
+pub(crate) fn discriminator(namespace: &str, name: &str) -> [u8; 8] {
     let hash = Sha256::digest(format!("{namespace}:{name}").as_bytes());
     hash[..8].try_into().unwrap()
 }
@@ -147,7 +147,7 @@ impl Chain {
         }))
     }
 
-    async fn send(&self, ixs: &[Instruction], payer: &Keypair, signers: &[&Keypair]) -> Result<Signature> {
+    pub(crate) async fn send(&self, ixs: &[Instruction], payer: &Keypair, signers: &[&Keypair]) -> Result<Signature> {
         let blockhash = self.rpc.get_latest_blockhash().await?;
         let mut all: Vec<&Keypair> = vec![payer];
         all.extend(signers.iter().copied().filter(|k| k.pubkey() != payer.pubkey()));
@@ -186,6 +186,56 @@ impl Chain {
             data,
         };
         self.send(&[ix], admin, &[]).await
+    }
+
+    /// A token account address for any token program (SPL Token or Token-2022).
+    pub fn ata_for(owner: &Pubkey, mint: &Pubkey, token_program: &Pubkey) -> Pubkey {
+        Pubkey::find_program_address(&[owner.as_ref(), token_program.as_ref(), mint.as_ref()], &ata_program()).0
+    }
+
+    /// Creates `owner`'s token account for `mint` if missing; `payer` pays rent.
+    pub fn create_ata_idempotent(payer: &Pubkey, owner: &Pubkey, mint: &Pubkey, token_program: &Pubkey) -> Instruction {
+        Instruction {
+            program_id: ata_program(),
+            accounts: vec![
+                AccountMeta::new(*payer, true),
+                AccountMeta::new(Self::ata_for(owner, mint, token_program), false),
+                AccountMeta::new_readonly(*owner, false),
+                AccountMeta::new_readonly(*mint, false),
+                AccountMeta::new_readonly(SYSTEM_PROGRAM, false),
+                AccountMeta::new_readonly(*token_program, false),
+            ],
+            data: vec![1],
+        }
+    }
+
+    /// A token account's balance in base units; 0 when it does not exist.
+    pub async fn token_balance(&self, account: &Pubkey) -> Result<u64> {
+        match self.rpc.get_token_account_balance(account).await {
+            Ok(b) => Ok(b.amount.parse()?),
+            Err(e) if e.to_string().contains("could not find account") || e.to_string().contains("Invalid param") => Ok(0),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Sends a version 0 transaction that may use address lookup tables (Jupiter routes do).
+    pub async fn send_v0(&self, ixs: &[Instruction], payer: &Keypair, signers: &[&Keypair], lookup_tables: &[Pubkey]) -> Result<Signature> {
+        use solana_sdk::address_lookup_table::state::AddressLookupTable;
+        use solana_sdk::address_lookup_table::AddressLookupTableAccount;
+        use solana_sdk::message::{v0, VersionedMessage};
+        use solana_sdk::transaction::VersionedTransaction;
+        let mut tables = Vec::new();
+        for key in lookup_tables {
+            let acc = self.rpc.get_account(key).await?;
+            let table = AddressLookupTable::deserialize(&acc.data).map_err(|e| anyhow!("lookup table {key}: {e}"))?;
+            tables.push(AddressLookupTableAccount { key: *key, addresses: table.addresses.to_vec() });
+        }
+        let blockhash = self.rpc.get_latest_blockhash().await?;
+        let message = v0::Message::try_compile(&payer.pubkey(), ixs, &tables, blockhash)?;
+        let mut all: Vec<&Keypair> = vec![payer];
+        all.extend(signers.iter().copied().filter(|k| k.pubkey() != payer.pubkey()));
+        let tx = VersionedTransaction::try_new(VersionedMessage::V0(message), &all)?;
+        self.rpc.send_and_confirm_transaction(&tx).await.map_err(|e| anyhow!(describe_rpc_error(&e)))
     }
 
     /// Mainnet: creates the config PDA around real USDC if it does not exist yet.

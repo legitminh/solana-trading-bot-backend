@@ -111,10 +111,17 @@ async fn wake(state: &AppState, agent: DueAgent) -> Result<()> {
         Decision::Wait(at) => reschedule(state, &agent.id, at).await,
         Decision::Buy(usdc) => {
             let lamports = ((usdc as u128 * 1_000_000_000 + cfg.price_usdc_per_sol as u128 - 1) / cfg.price_usdc_per_sol as u128) as i64;
-            match net.chain.trade(&net.platform, &keypair, &vault_addr, &cfg.usdc_mint, usdc).await {
-                Ok(sig) => {
+            // Test networks mint mock USDC at the config price; mainnet converts through Jupiter.
+            let result = if cfg.mock {
+                net.chain.trade(&net.platform, &keypair, &vault_addr, &cfg.usdc_mint, usdc).await.map(|sig| (sig.to_string(), lamports, usdc))
+            } else {
+                crate::live::convert_sol(state, net, &keypair, &vault_addr, &cfg.usdc_mint, cfg.price_usdc_per_sol, usdc).await
+                    .map(|(sig, spent, got)| (sig, spent as i64, got))
+            };
+            match result {
+                Ok((sig, lamports, usdc)) => {
                     let msg = format!("bought {} USDC for {} SOL", fmt_units(usdc, 6), fmt_units(lamports as u64, 9));
-                    record(state, &agent.id, &keypair, "trade", &msg, Some(&sig.to_string()), Some(lamports), Some(usdc as i64)).await?;
+                    record(state, &agent.id, &keypair, "trade", &msg, Some(&sig), Some(lamports), Some(usdc as i64)).await?;
                     reschedule(state, &agent.id, Utc::now().timestamp() + vault.interval_secs as i64).await
                 }
                 Err(e) => {

@@ -17,6 +17,10 @@ mod portfolio;
 mod discovery;
 mod feed;
 mod networks;
+mod jupiter;
+mod live;
+#[cfg(test)]
+mod live_e2e;
 
 use anyhow::Context;
 use axum::extract::State;
@@ -119,6 +123,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/agents/{id}/paper/start", post(paper::start))
         .route("/api/agents/{id}/paper/stop", post(paper::stop))
         .route("/api/agents/{id}/paper/reset", post(paper::reset))
+        .route("/api/agents/{id}/promote", post(paper::promote))
         .route("/api/agents/{id}/ledger", get(paper::ledger))
         .route("/api/agents/{id}/ledger/verify", get(paper::verify))
         .route("/api/agents/{id}/ledger/export", get(paper::export))

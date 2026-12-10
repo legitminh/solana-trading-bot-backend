@@ -59,8 +59,14 @@ pub async fn summary(State(state): State<AppState>, AuthUser(user): AuthUser) ->
         if kind == "copy" {
             let Some(_) = started else { continue };
             let Ok(Some((equity, starting))) = crate::paper::value(&state, id).await else { continue };
-            add(&mut out.paper, equity, Some(starting));
-            out.holdings.push(Holding { agent_id: id, name, kind, money: "paper", status, value_usd: equity, invested_usd: Some(starting), detail: "simulated money, copying wallets".into() });
+            // A promoted copy agent's book tracks its vault: test or real money, not paper.
+            let (money, bucket, detail) = match network.as_str() {
+                "paper" => ("paper", &mut out.paper, "simulated money, copying wallets".to_string()),
+                "mainnet" => ("real", &mut out.real, "copying wallets from a mainnet vault".to_string()),
+                n => ("test", &mut out.test, format!("copying wallets from a {n} vault")),
+            };
+            add(bucket, equity, Some(starting));
+            out.holdings.push(Holding { agent_id: id, name, kind, money, status, value_usd: equity, invested_usd: Some(starting), detail });
             continue;
         }
         let Some(addr) = vault.as_deref().and_then(|a| Pubkey::from_str(a).ok()) else { continue };

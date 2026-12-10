@@ -44,15 +44,18 @@ wallets are replayed separately and labelled as hindsight.
 assume the leader's price plus slippage; real fills come later. Historical
 prices for unpriced tokens use the last trade seen by any tracked wallet.
 
-## 3. Paper trading leaves a signed, chained record
+## 3. Paper and live trading leave one signed, chained record
 
 A paper agent copies leaders' **live** trades with simulated money at the
-current Jupiter price. Every decision, including each skip, is appended to a
-ledger:
+current Jupiter price. Promoted to devnet or mainnet, the same agent keeps the
+same ledger and adds its own on-chain transaction to every fill. Every
+decision, including each skip and each promotion, is appended to the ledger:
 
 ```
-canonical = seq|agent_id|ts_ms|kind|leader|leader_signature|mint|token_amount|usd|fee_usd|price_usd|price_source|note|prev_hash
+v1        = seq|agent_id|ts_ms|kind|leader|leader_signature|mint|token_amount|usd|fee_usd|price_usd|price_source|note|prev_hash
             (numbers with 9 decimals, empty when absent)
+canonical = v1                              for version 1 entries (written before networks)
+canonical = v1|network|tx_signature         for version 2 entries (network is paper, localnet, devnet or mainnet)
 hash      = hex(sha256(canonical))
 signature = ed25519(agent private key, hash as UTF-8), base58
 ```
@@ -61,7 +64,9 @@ Each entry contains the previous entry's hash, so editing, deleting or
 reordering any entry breaks every hash after it. Each hash is signed by the
 agent's own key, whose public key is shown on the agent page. Each copied trade
 names the leader's on-chain transaction (`leader_signature`), so anyone can
-confirm the leader really traded at that time.
+confirm the leader really traded at that time. A fill on devnet or mainnet
+also names the agent's own transaction (`tx_signature`), so anyone can confirm
+the copy happened, at what size, and in which vault.
 
 The first entry records the rules (`rules sha256 …`) and the leaders, so the
 agent can't quietly swap rules midway.

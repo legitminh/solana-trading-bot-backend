@@ -131,6 +131,11 @@ impl HistorySource {
         }
     }
 
+    /// Mainnet JSON-RPC, for facts about mainnet tokens (decimals, token program).
+    pub fn rpc_url(&self) -> &str {
+        match self { HistorySource::Helius { rpc, .. } => rpc, HistorySource::Rpc { url } => url }
+    }
+
     pub fn name(&self) -> &'static str {
         match self { HistorySource::Helius { .. } => "helius", HistorySource::Rpc { .. } => "rpc" }
     }
@@ -359,6 +364,29 @@ pub async fn fetch_sol_daily(http: &reqwest::Client, days: u32) -> Result<Vec<(N
         }
     }
     Ok(out)
+}
+
+/// A mainnet token's decimals and owning token program (SPL Token or Token-2022).
+#[derive(Debug, Clone, Copy)]
+pub struct MintInfo {
+    pub decimals: u8,
+    pub token_program: solana_sdk::pubkey::Pubkey,
+}
+
+/// Looks a mainnet mint up once and remembers it: neither field ever changes.
+pub async fn mint_info(http: &reqwest::Client, rpc_url: &str, mint: &str) -> Result<MintInfo> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, MintInfo>>> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(m) = cache.lock().unwrap().get(mint) {
+        return Ok(*m);
+    }
+    let v = rpc_call(http, rpc_url, "getAccountInfo", serde_json::json!([mint, { "encoding": "jsonParsed" }])).await?;
+    let value = &v["value"];
+    let decimals = value["data"]["parsed"]["info"]["decimals"].as_u64().ok_or_else(|| anyhow!("{mint} is not a token mint"))? as u8;
+    let token_program = value["owner"].as_str().and_then(|o| o.parse().ok()).ok_or_else(|| anyhow!("{mint}: no owner"))?;
+    let info = MintInfo { decimals, token_program };
+    cache.lock().unwrap().insert(mint.to_string(), info);
+    Ok(info)
 }
 
 pub fn jup_base() -> String {

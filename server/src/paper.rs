@@ -14,7 +14,9 @@ use crate::backtest::{self, Universe, WalletData};
 use crate::copytrade::{median, Book, CopyConfig, Lane, LeaderPick, Position};
 use crate::crypto::open_agent_key;
 use crate::error::{ApiError, ApiResult};
+use crate::live;
 use crate::market::{self, Side, Trade};
+use crate::networks::Network;
 use crate::strategy::{Decision, SignalView};
 use crate::wallets::{self, Paged, PageQuery};
 use crate::AppState;
@@ -24,6 +26,7 @@ use axum::Json;
 use chrono::{DateTime, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use solana_sdk::pubkey::Pubkey;
 use solana_sdk::signature::{Keypair, Signature, Signer};
 use std::collections::HashMap;
 use std::str::FromStr;
@@ -148,15 +151,27 @@ struct Entry<'a> {
     price_usd: Option<f64>,
     price_source: Option<&'a str>,
     note: Option<String>,
+    /// The network the entry happened on (default "paper").
+    network: Option<&'a str>,
+    /// The agent's own transaction, for fills on a chain.
+    tx_signature: Option<&'a str>,
 }
 
 fn opt(v: Option<f64>) -> String { v.map(|x| format!("{x:.9}")).unwrap_or_default() }
 
-/// The exact bytes an entry's hash covers. Documented in docs/PROOF.md.
+/// The exact bytes a version 1 entry's hash covers. Documented in docs/PROOF.md.
 #[allow(clippy::too_many_arguments)]
 pub fn canonical(seq: i64, agent: &Uuid, ts: DateTime<Utc>, kind: &str, leader: &str, lsig: &str, mint: &str, amount: Option<f64>, usd: Option<f64>, fee: Option<f64>, price: Option<f64>, source: &str, note: &str, prev: &str) -> String {
     format!("{seq}|{agent}|{}|{kind}|{leader}|{lsig}|{mint}|{}|{}|{}|{}|{source}|{note}|{prev}", ts.timestamp_millis(), opt(amount), opt(usd), opt(fee), opt(price))
 }
+
+/// Version 2 appends the network and the agent's own transaction to version 1.
+pub fn canonical_v2(v1: &str, network: &str, tx: &str) -> String {
+    format!("{v1}|{network}|{tx}")
+}
+
+/// Current entries are written as version 2.
+const LEDGER_VERSION: i16 = 2;
 
 async fn append(tx: &mut sqlx::PgConnection, agent: &Uuid, key: &Keypair, e: Entry<'_>) -> Result<()> {
     let last: Option<(i64, String)> = sqlx::query_as("SELECT seq, hash FROM paper_ledger WHERE agent_id = $1 ORDER BY seq DESC LIMIT 1").bind(agent).fetch_optional(&mut *tx).await?;
@@ -164,15 +179,23 @@ async fn append(tx: &mut sqlx::PgConnection, agent: &Uuid, key: &Keypair, e: Ent
     // Millisecond precision, as stored and hashed.
     let ts = DateTime::from_timestamp_millis(Utc::now().timestamp_millis()).unwrap();
     let note = e.note.unwrap_or_default();
-    let body = canonical(seq, agent, ts, e.kind, e.leader.unwrap_or(""), e.leader_signature.unwrap_or(""), e.mint.unwrap_or(""), e.token_amount, e.usd, e.fee_usd, e.price_usd, e.price_source.unwrap_or(""), &note, &prev);
+    // Entries happen on the agent's current network unless they say otherwise (a promotion names its target).
+    let current: String = match e.network {
+        Some(n) => n.to_string(),
+        None => sqlx::query_scalar("SELECT network FROM agents WHERE id = $1").bind(agent).fetch_one(&mut *tx).await?,
+    };
+    let network = current.as_str();
+    let v1 = canonical(seq, agent, ts, e.kind, e.leader.unwrap_or(""), e.leader_signature.unwrap_or(""), e.mint.unwrap_or(""), e.token_amount, e.usd, e.fee_usd, e.price_usd, e.price_source.unwrap_or(""), &note, &prev);
+    let body = canonical_v2(&v1, network, e.tx_signature.unwrap_or(""));
     let hash = hex::encode(Sha256::digest(body.as_bytes()));
     let sig = key.sign_message(hash.as_bytes());
     sqlx::query(
-        "INSERT INTO paper_ledger (seq, agent_id, ts, kind, leader, leader_signature, mint, token_amount, usd, fee_usd, price_usd, price_source, note, prev_hash, hash, agent_signature)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)",
+        "INSERT INTO paper_ledger (seq, agent_id, ts, kind, leader, leader_signature, mint, token_amount, usd, fee_usd, price_usd, price_source, note, prev_hash, hash, agent_signature, network, tx_signature, version)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)",
     )
     .bind(seq).bind(agent).bind(ts).bind(e.kind).bind(e.leader).bind(e.leader_signature).bind(e.mint).bind(e.token_amount)
     .bind(e.usd).bind(e.fee_usd).bind(e.price_usd).bind(e.price_source).bind(&note).bind(&prev).bind(&hash).bind(sig.to_string())
+    .bind(network).bind(e.tx_signature).bind(LEDGER_VERSION)
     .execute(&mut *tx).await?;
     Ok(())
 }
@@ -194,9 +217,12 @@ pub struct LedgerRow {
     prev_hash: String,
     hash: String,
     agent_signature: String,
+    network: String,
+    tx_signature: Option<String>,
+    version: i16,
 }
 
-const LEDGER_COLS: &str = "seq, ts, kind, leader, leader_signature, mint, token_amount, usd, fee_usd, price_usd, price_source, note, prev_hash, hash, agent_signature";
+const LEDGER_COLS: &str = "seq, ts, kind, leader, leader_signature, mint, token_amount, usd, fee_usd, price_usd, price_source, note, prev_hash, hash, agent_signature, network, tx_signature, version";
 
 pub async fn ledger(State(state): State<AppState>, AuthUser(user): AuthUser, Path(id): Path<Uuid>, Query(q): Query<PageQuery>) -> ApiResult<Json<Paged<LedgerRow>>> {
     copy_agent(&state, user, id).await?;
@@ -215,7 +241,12 @@ pub fn verify_chain(agent: &Uuid, pubkey: &str, rows: &[LedgerRow]) -> (bool, Op
     for (i, r) in rows.iter().enumerate() {
         if r.seq != i as i64 + 1 { return (false, Some(r.seq), "a sequence number is missing".into()); }
         if r.prev_hash != prev { return (false, Some(r.seq), "the chain is broken: prev_hash does not match".into()); }
-        let body = canonical(r.seq, agent, r.ts, &r.kind, r.leader.as_deref().unwrap_or(""), r.leader_signature.as_deref().unwrap_or(""), r.mint.as_deref().unwrap_or(""), r.token_amount, r.usd, r.fee_usd, r.price_usd, r.price_source.as_deref().unwrap_or(""), r.note.as_deref().unwrap_or(""), &r.prev_hash);
+        let v1 = canonical(r.seq, agent, r.ts, &r.kind, r.leader.as_deref().unwrap_or(""), r.leader_signature.as_deref().unwrap_or(""), r.mint.as_deref().unwrap_or(""), r.token_amount, r.usd, r.fee_usd, r.price_usd, r.price_source.as_deref().unwrap_or(""), r.note.as_deref().unwrap_or(""), &r.prev_hash);
+        let body = match r.version {
+            1 => v1,
+            2 => canonical_v2(&v1, &r.network, r.tx_signature.as_deref().unwrap_or("")),
+            v => return (false, Some(r.seq), format!("unknown entry version {v}")),
+        };
         let hash = hex::encode(Sha256::digest(body.as_bytes()));
         if hash != r.hash { return (false, Some(r.seq), "an entry was changed after it was written".into()); }
         let ok = Signature::from_str(&r.agent_signature).is_ok_and(|s| s.verify(pk.as_ref(), r.hash.as_bytes()));
@@ -240,10 +271,10 @@ pub async fn export(State(state): State<AppState>, AuthUser(user): AuthUser, Pat
     let agent = load_owned(&state, user, id).await?;
     let rows = all_entries(&state, id).await?;
     Ok(Json(serde_json::json!({
-        "format": "tallyhand-paper-ledger/1",
+        "format": "tallyhand-paper-ledger/2",
         "agent_id": id,
         "agent_pubkey": agent.pubkey,
-        "canonical": "seq|agent_id|ts_ms|kind|leader|leader_signature|mint|token_amount|usd|fee_usd|price_usd|price_source|note|prev_hash; numbers with 9 decimals, empty when null; hash = hex(sha256(canonical)); agent_signature = ed25519(agent key, hash as UTF-8), base58",
+        "canonical": "version 1: seq|agent_id|ts_ms|kind|leader|leader_signature|mint|token_amount|usd|fee_usd|price_usd|price_source|note|prev_hash; version 2: the same, then |network|tx_signature; numbers with 9 decimals, empty when null; hash = hex(sha256(canonical)); agent_signature = ed25519(agent key, hash as UTF-8), base58",
         "genesis_prev_hash": GENESIS,
         "entries": rows,
     })))
@@ -294,16 +325,16 @@ pub async fn start(State(state): State<AppState>, AuthUser(user): AuthUser, Path
         return Err(ApiError::Conflict("already paper trading".into()));
     }
     cfg.validate().map_err(ApiError::BadRequest)?;
-    // No hand-picked leaders: take today's top wallets under the agent's rules.
-    if cfg.leaders.is_empty() {
-        let universe = load_universe(&state).await?;
-        let c = cfg.clone();
-        let ranked = tokio::task::spawn_blocking(move || universe.rank(&c, Utc::now())).await.map_err(anyhow::Error::from)?;
-        if ranked.is_empty() {
-            return Err(ApiError::BadRequest("no tracked wallet meets these rules yet; add wallets or loosen the rules".into()));
+    choose_leaders(&state, id, &mut cfg).await?;
+    // On a chain the vault must be on, or every signal would be skipped.
+    let (network, vault): (String, Option<String>) = sqlx::query_as("SELECT network, vault_address FROM agents WHERE id = $1").bind(id).fetch_one(&state.db).await?;
+    if network != "paper" {
+        let net = state.nets.for_agent(&network)?;
+        let addr = vault.and_then(|v| v.parse().ok()).ok_or_else(|| ApiError::BadRequest(format!("link a {network} vault first")))?;
+        let v = net.chain.vault(&addr).await.map_err(ApiError::Internal)?.ok_or_else(|| ApiError::BadRequest("the vault was closed".into()))?;
+        if !v.active {
+            return Err(ApiError::BadRequest("turn the vault on from your wallet first".into()));
         }
-        cfg.leaders = ranked.into_iter().take(cfg.max_leaders).map(|(w, _)| LeaderPick { wallet: w, weight: 1.0 }).collect();
-        sqlx::query("UPDATE agents SET copy_config = $2 WHERE id = $1").bind(id).bind(serde_json::to_value(&cfg).map_err(anyhow::Error::from)?).execute(&state.db).await?;
     }
     let key = agent_key(&state, id).await?;
     let mut tx = state.db.begin().await?;
@@ -323,6 +354,99 @@ pub async fn start(State(state): State<AppState>, AuthUser(user): AuthUser, Path
     tx.commit().await?;
     snapshot(&state, id).await.ok();
     Ok(Json(serde_json::json!({ "ok": true, "leaders": cfg.leaders })))
+}
+
+/// No hand-picked leaders: take today's top wallets under the agent's rules and save them.
+async fn choose_leaders(state: &AppState, id: Uuid, cfg: &mut CopyConfig) -> ApiResult<()> {
+    if !cfg.leaders.is_empty() {
+        return Ok(());
+    }
+    let universe = load_universe(state).await?;
+    let c = cfg.clone();
+    let ranked = tokio::task::spawn_blocking(move || universe.rank(&c, Utc::now())).await.map_err(anyhow::Error::from)?;
+    if ranked.is_empty() {
+        return Err(ApiError::BadRequest("no tracked wallet meets these rules yet; add wallets or loosen the rules".into()));
+    }
+    cfg.leaders = ranked.into_iter().take(cfg.max_leaders).map(|(w, _)| LeaderPick { wallet: w, weight: 1.0 }).collect();
+    sqlx::query("UPDATE agents SET copy_config = $2 WHERE id = $1").bind(id).bind(serde_json::to_value(&*cfg).map_err(anyhow::Error::from)?).execute(&state.db).await?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+pub struct PromoteBody {
+    network: String,
+    /// The wallet that created the vault on the target network.
+    owner_wallet: Option<String>,
+    /// Mainnet only: the owner understands this trades real money.
+    #[serde(default)]
+    confirm_real_money: bool,
+}
+
+/// Moves a stopped copy agent to another network: paper, or a chain where the
+/// owner has created and funded a vault for it. The book restarts from that
+/// network's balance; rules, backtests and the ledger carry over.
+pub async fn promote(State(state): State<AppState>, AuthUser(user): AuthUser, Path(id): Path<Uuid>, Json(body): Json<PromoteBody>) -> ApiResult<Json<serde_json::Value>> {
+    let (mut cfg, status, _) = copy_agent(&state, user, id).await?;
+    if status == "running" {
+        return Err(ApiError::Conflict("stop the agent before moving it".into()));
+    }
+    let agent = load_owned(&state, user, id).await?;
+    let target = Network::parse(&body.network).ok_or_else(|| ApiError::BadRequest(format!("unknown network {}", body.network)))?;
+    if target.as_str() == agent.network {
+        return Err(ApiError::BadRequest(format!("the agent is already on {}", target.as_str())));
+    }
+    cfg.validate().map_err(ApiError::BadRequest)?;
+    choose_leaders(&state, id, &mut cfg).await?;
+
+    let (start_usd, owner, vault) = if target == Network::Paper {
+        (cfg.starting_usd, None, None)
+    } else {
+        let net = state.nets.for_agent(target.as_str())?;
+        if target.real_money() && !body.confirm_real_money {
+            return Err(ApiError::BadRequest("mainnet trades real money: confirm to continue".into()));
+        }
+        let owner: Pubkey = body.owner_wallet.as_deref().or(agent.owner_wallet.as_deref())
+            .and_then(|w| w.parse().ok()).ok_or_else(|| ApiError::BadRequest("connect the wallet that owns the vault".into()))?;
+        let agent_key: Pubkey = agent.pubkey.parse().map_err(|e: solana_sdk::pubkey::ParsePubkeyError| ApiError::Internal(e.into()))?;
+        let addr = net.chain.vault_pda(&owner, &agent_key);
+        let v = net.chain.vault(&addr).await.map_err(ApiError::Internal)?
+            .ok_or_else(|| ApiError::BadRequest(format!("create this agent's vault on {} first", target.as_str())))?;
+        if v.agent != agent.pubkey || v.owner != owner.to_string() {
+            return Err(ApiError::BadRequest("that vault belongs to a different agent or wallet".into()));
+        }
+        let usd = v.usdc_balance as f64 / 1e6;
+        if usd < 0.01 {
+            return Err(ApiError::BadRequest("the vault holds no USDC yet: deposit USDC, or SOL and convert it".into()));
+        }
+        (usd, Some(owner.to_string()), Some(addr.to_string()))
+    };
+
+    let key = agent_key(&state, id).await?;
+    let sol = market::current_prices(&state.http, &[market::WSOL.to_string()]).await.get(market::WSOL).copied();
+    let wallets: Vec<String> = cfg.leaders.iter().map(|l| l.wallet.clone()).collect();
+    let book = Book::new(start_usd, &cfg.weights_for(&wallets));
+    let rules = hex::encode(Sha256::digest(serde_json::to_vec(&cfg).map_err(anyhow::Error::from)?));
+    let mut tx = state.db.begin().await?;
+    sqlx::query("SELECT id FROM agents WHERE id = $1 FOR UPDATE").bind(id).execute(&mut *tx).await?;
+    for table in ["paper_positions", "paper_lanes"] {
+        sqlx::query(&format!("DELETE FROM {table} WHERE agent_id = $1")).bind(id).execute(&mut *tx).await?;
+    }
+    save_book(&mut tx, id, &Book { reserve: 0.0, fees: 0.0, ..book }).await?;
+    sqlx::query(
+        "UPDATE agents SET network = $2, owner_wallet = COALESCE($3, owner_wallet), vault_address = $4, book_start_usd = $5,
+         paper_started_at = now(), paper_sol_start = $6 WHERE id = $1",
+    )
+    .bind(id).bind(target.as_str()).bind(&owner).bind(&vault).bind((target != Network::Paper).then_some(start_usd)).bind(sol)
+    .execute(&mut *tx).await?;
+    append(&mut tx, &id, &key, Entry {
+        kind: "promote", usd: Some(start_usd), price_usd: sol, price_source: Some("jupiter:SOL"), network: Some(target.as_str()),
+        note: Some(format!("from {} to {}{}; rules sha256 {rules}; leaders {}", agent.network, target.as_str(),
+            vault.as_deref().map(|v| format!("; vault {v}")).unwrap_or_default(), wallets.join(","))),
+        ..Default::default()
+    }).await?;
+    tx.commit().await?;
+    snapshot(&state, id).await.ok();
+    Ok(Json(serde_json::json!({ "ok": true, "network": target.as_str(), "starting_usd": start_usd, "vault": vault })))
 }
 
 pub async fn stop(State(state): State<AppState>, AuthUser(user): AuthUser, Path(id): Path<Uuid>) -> ApiResult<Json<serde_json::Value>> {
@@ -376,15 +500,17 @@ pub async fn on_leader_trades(state: &AppState, leader: &str, trades: &[Trade]) 
     }
 }
 
-async fn handle(state: &AppState, id: Uuid, cfg: &CopyConfig, leader: &str, t: &Trade) -> Result<()> {
-    let key = agent_key(state, id).await?;
+/// What a signal needs besides the book: the leader's position before this
+/// trade, their typical size and record, and the live price we would fill at.
+struct SignalFacts { held_before: f64, median: f64, stats: Option<(f64, Option<f64>)>, price: f64, source: &'static str }
+
+async fn signal_facts(state: &AppState, cfg: &CopyConfig, leader: &str, t: &Trade) -> Result<SignalFacts> {
     let leader_trades = wallets::load_trades(state, leader).await?;
     let held_before: f64 = leader_trades.iter().filter(|x| x.mint == t.mint && (x.ts, &x.signature) < (t.ts, &t.signature))
         .fold(0.0, |h, x| match x.side { Side::Buy => h + x.token_amount, Side::Sell => (h - x.token_amount).max(0.0) });
-    let med = median(leader_trades.iter().filter(|x| x.ts < t.ts).filter_map(|x| x.usd).collect());
+    let median = median(leader_trades.iter().filter(|x| x.ts < t.ts).filter_map(|x| x.usd).collect());
     let stats: Option<(f64, Option<f64>)> = sqlx::query_as("SELECT pnl_usd, win_rate FROM wallet_stats WHERE wallet = $1 AND window_days = $2")
         .bind(leader).bind(cfg.window_days).fetch_optional(&state.db).await?;
-
     // Live price: Jupiter now (we act after the leader), else the leader's fill.
     let live = market::current_prices(&state.http, &[t.mint.clone()]).await.get(&t.mint).copied().filter(|p| p.is_finite() && *p > 0.0);
     let (price, source) = match (live, t.price_usd()) {
@@ -392,43 +518,118 @@ async fn handle(state: &AppState, id: Uuid, cfg: &CopyConfig, leader: &str, t: &
         (None, Some(p)) => (p, "leader"),
         (None, None) => (0.0, "none"),
     };
+    Ok(SignalFacts { held_before, median, stats, price, source })
+}
 
-    let mut tx = state.db.begin().await?;
-    sqlx::query("SELECT id FROM agents WHERE id = $1 FOR UPDATE").bind(id).execute(&mut *tx).await?;
-    let mut book = load_book(&mut tx, id).await?;
+fn decide(book: &Book, cfg: &CopyConfig, leader: &str, t: &Trade, f: &SignalFacts) -> (SignalView, Decision) {
     let signal = SignalView {
         leader: leader.to_string(),
         side: t.side,
         mint: t.mint.clone(),
         leader_usd: t.usd.unwrap_or(0.0),
         leader_price: t.price_usd().unwrap_or(0.0),
-        leader_median_usd: med,
-        leader_sell_fraction: if t.side == Side::Sell && held_before > 0.0 { (t.token_amount / held_before).min(1.0) } else { 1.0 },
+        leader_median_usd: f.median,
+        leader_sell_fraction: if t.side == Side::Sell && f.held_before > 0.0 { (t.token_amount / f.held_before).min(1.0) } else { 1.0 },
         leader_weight: book.lanes.get(leader).map_or(0.0, |l| l.weight),
-        leader_pnl_usd: stats.map_or(0.0, |s| s.0),
-        leader_win_rate: stats.and_then(|s| s.1).unwrap_or(0.0),
+        leader_pnl_usd: f.stats.map_or(0.0, |s| s.0),
+        leader_win_rate: f.stats.and_then(|s| s.1).unwrap_or(0.0),
         hour_utc: t.ts.hour(),
     };
     let strategy = cfg.build_strategy();
+    let price = f.price;
     let mark = |m: &str| if m == t.mint { Some(price) } else { None };
     let mut decision = book.decide(cfg, strategy.as_ref(), &signal, &mark);
     if price <= 0.0 && !matches!(decision, Decision::Skip { .. }) {
         decision = Decision::Skip { reason: "no price available".into() };
     }
+    (signal, decision)
+}
+
+async fn handle(state: &AppState, id: Uuid, cfg: &CopyConfig, leader: &str, t: &Trade) -> Result<()> {
+    let key = agent_key(state, id).await?;
+    let (network, vault): (String, Option<String>) = sqlx::query_as("SELECT network, vault_address FROM agents WHERE id = $1").bind(id).fetch_one(&state.db).await?;
+    let facts = signal_facts(state, cfg, leader, t).await?;
+    if network != "paper" {
+        return handle_live(state, id, &key, cfg, leader, t, &facts, &network, vault.as_deref()).await;
+    }
+
+    let mut tx = state.db.begin().await?;
+    sqlx::query("SELECT id FROM agents WHERE id = $1 FOR UPDATE").bind(id).execute(&mut *tx).await?;
+    let mut book = load_book(&mut tx, id).await?;
+    let (signal, decision) = decide(&book, cfg, leader, t, &facts);
     let common = Entry { leader: Some(leader), leader_signature: Some(&t.signature), mint: Some(&t.mint), ..Default::default() };
     match &decision {
         Decision::Skip { reason } => {
             append(&mut tx, &id, &key, Entry { kind: "skip", usd: t.usd, note: Some(format!("{} {}: {reason}", signal.side.as_str(), fmt_usd(t.usd))), ..common }).await?;
         }
         d => {
-            if let Some(f) = book.apply(cfg, leader, &t.mint, d, price) {
+            if let Some(f) = book.apply(cfg, leader, &t.mint, d, facts.price) {
                 let note = match f.realized { Some(r) => format!("realized {}", fmt_usd(Some(r))), None => format!("leader {} {}", f.side.as_str(), fmt_usd(t.usd)) };
                 append(&mut tx, &id, &key, Entry {
                     kind: f.side.as_str(), token_amount: Some(f.token_amount), usd: Some(f.usd), fee_usd: Some(f.fee_usd),
-                    price_usd: Some(f.price), price_source: Some(source), note: Some(note), ..common
+                    price_usd: Some(f.price), price_source: Some(facts.source), note: Some(note), ..common
                 }).await?;
                 save_book(&mut tx, id, &book).await?;
             }
+        }
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// A chain network: decide on the book as on paper, swap in the vault without
+/// holding a database connection, then record what actually moved.
+#[allow(clippy::too_many_arguments)]
+async fn handle_live(state: &AppState, id: Uuid, key: &Keypair, cfg: &CopyConfig, leader: &str, t: &Trade, facts: &SignalFacts, network: &str, vault: Option<&str>) -> Result<()> {
+    let lock = live::agent_lock(id);
+    let _held = lock.lock().await;
+    let mut conn = state.db.acquire().await?;
+    let book = load_book(&mut conn, id).await?;
+    drop(conn);
+    let (signal, decision) = decide(&book, cfg, leader, t, facts);
+    let common = Entry { leader: Some(leader), leader_signature: Some(&t.signature), mint: Some(&t.mint), network: Some(network), ..Default::default() };
+    let skip_note = |reason: &str| format!("{} {}: {reason}", signal.side.as_str(), fmt_usd(t.usd));
+
+    let order = match &decision {
+        Decision::Skip { reason } => Err(reason.clone()),
+        Decision::Buy { usd } => Ok(live::Order { mint: &t.mint, side: Side::Buy, usd: *usd, tokens: 0.0, price: facts.price }),
+        Decision::Sell { fraction } => {
+            let held = book.lanes.get(leader).and_then(|l| l.positions.get(&t.mint)).map_or(0.0, |p| p.amount);
+            Ok(live::Order { mint: &t.mint, side: Side::Sell, usd: 0.0, tokens: held * fraction.clamp(0.0, 1.0), price: facts.price })
+        }
+    };
+    let outcome = match order {
+        Err(reason) => Err(reason),
+        Ok(order) => {
+            let net = state.nets.for_agent(network).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let vault = vault.and_then(|v| v.parse().ok()).ok_or_else(|| anyhow::anyhow!("no vault linked on {network}"))?;
+            match live::execute(state, net, key, &vault, cfg, order).await {
+                Ok(live::Outcome::Filled(f)) => Ok(f),
+                Ok(live::Outcome::Skipped(why)) => Err(format!("vault: {why}")),
+                Err(e) => {
+                    tracing::warn!(agent = %id, network, "live fill failed: {e:#}");
+                    Err(format!("swap failed: {e:#}"))
+                }
+            }
+        }
+    };
+
+    let mut tx = state.db.begin().await?;
+    sqlx::query("SELECT id FROM agents WHERE id = $1 FOR UPDATE").bind(id).execute(&mut *tx).await?;
+    match outcome {
+        Err(reason) => {
+            append(&mut tx, &id, key, Entry { kind: "skip", usd: t.usd, note: Some(skip_note(&reason)), ..common }).await?;
+        }
+        Ok(f) => {
+            let mut book = load_book(&mut tx, id).await?;
+            let fill = book.apply_actual(cfg, leader, &t.mint, f.side, f.tokens, f.usd, f.fee_usd);
+            let note = match fill.as_ref().and_then(|x| x.realized) { Some(r) => format!("realized {}", fmt_usd(Some(r))), None => format!("leader {} {}", f.side.as_str(), fmt_usd(t.usd)) };
+            append(&mut tx, &id, key, Entry {
+                kind: f.side.as_str(), token_amount: Some(f.tokens), usd: Some(f.usd), fee_usd: Some(f.fee_usd),
+                price_usd: Some(if f.tokens > 0.0 { f.usd / f.tokens } else { facts.price }), price_source: Some(f.source),
+                note: Some(note), tx_signature: Some(&f.tx), ..common
+            }).await?;
+            save_book(&mut tx, id, &book).await?;
         }
     }
     tx.commit().await?;
@@ -443,16 +644,17 @@ fn fmt_usd(v: Option<f64>) -> String {
 async fn snapshot(state: &AppState, id: Uuid) -> Result<()> {
     let mut conn = state.db.acquire().await?;
     let book = load_book(&mut conn, id).await?;
-    let (cfg, sol_start): (Option<serde_json::Value>, Option<f64>) = sqlx::query_as("SELECT copy_config, paper_sol_start FROM agents WHERE id = $1").bind(id).fetch_one(&mut *conn).await?;
-    let starting = cfg.and_then(|c| serde_json::from_value::<CopyConfig>(c).ok()).map_or(0.0, |c| c.starting_usd);
+    let (cfg, sol_start, network, book_start): (Option<serde_json::Value>, Option<f64>, String, Option<f64>) =
+        sqlx::query_as("SELECT copy_config, paper_sol_start, network, book_start_usd FROM agents WHERE id = $1").bind(id).fetch_one(&mut *conn).await?;
+    let starting = book_start.unwrap_or_else(|| cfg.and_then(|c| serde_json::from_value::<CopyConfig>(c).ok()).map_or(0.0, |c| c.starting_usd));
     let mut mints: Vec<String> = book.lanes.values().flat_map(|l| l.positions.keys().cloned()).collect();
     mints.push(market::WSOL.into());
     drop(conn); // never hold a pool connection across a network call
     let prices = market::current_prices(&state.http, &mints).await;
     let equity = book.equity(&|m| prices.get(m).copied());
     let bench = match (sol_start, prices.get(market::WSOL)) { (Some(a), Some(b)) if a > 0.0 => starting * b / a, _ => starting };
-    sqlx::query("INSERT INTO paper_equity (agent_id, ts, equity_usd, cash_usd, benchmark_usd) VALUES ($1, now(), $2, $3, $4) ON CONFLICT DO NOTHING")
-        .bind(id).bind(equity).bind(book.cash()).bind(bench).execute(&state.db).await?;
+    sqlx::query("INSERT INTO paper_equity (agent_id, ts, equity_usd, cash_usd, benchmark_usd, network) VALUES ($1, now(), $2, $3, $4, $5) ON CONFLICT DO NOTHING")
+        .bind(id).bind(equity).bind(book.cash()).bind(bench).bind(network).execute(&state.db).await?;
     Ok(())
 }
 
@@ -481,7 +683,7 @@ pub struct PositionView {
 /// A running or stopped paper agent's value now and its starting balance.
 pub async fn value(state: &AppState, id: Uuid) -> Result<Option<(f64, f64)>> {
     let mut conn = state.db.acquire().await?;
-    let cfg: Option<serde_json::Value> = sqlx::query_scalar("SELECT copy_config FROM agents WHERE id = $1").bind(id).fetch_one(&mut *conn).await?;
+    let (cfg, book_start): (Option<serde_json::Value>, Option<f64>) = sqlx::query_as("SELECT copy_config, book_start_usd FROM agents WHERE id = $1").bind(id).fetch_one(&mut *conn).await?;
     let Some(cfg) = cfg.and_then(|c| serde_json::from_value::<CopyConfig>(c).ok()) else { return Ok(None) };
     let book = load_book(&mut conn, id).await?;
     if book.lanes.is_empty() {
@@ -490,13 +692,15 @@ pub async fn value(state: &AppState, id: Uuid) -> Result<Option<(f64, f64)>> {
     drop(conn);
     let mints: Vec<String> = book.lanes.values().flat_map(|l| l.positions.keys().cloned()).collect();
     let prices = market::current_prices(&state.http, &mints).await;
-    Ok(Some((book.equity(&|m| prices.get(m).copied()), cfg.starting_usd)))
+    Ok(Some((book.equity(&|m| prices.get(m).copied()), book_start.unwrap_or(cfg.starting_usd))))
 }
 
 pub async fn summary(State(state): State<AppState>, AuthUser(user): AuthUser, Path(id): Path<Uuid>) -> ApiResult<Json<serde_json::Value>> {
     let (cfg, status, started) = copy_agent(&state, user, id).await?;
     let mut conn = state.db.acquire().await?;
     let book = load_book(&mut conn, id).await?;
+    let (network, book_start): (String, Option<f64>) = sqlx::query_as("SELECT network, book_start_usd FROM agents WHERE id = $1").bind(id).fetch_one(&mut *conn).await?;
+    let starting = book_start.unwrap_or(cfg.starting_usd);
     drop(conn);
     let mints: Vec<String> = book.lanes.values().flat_map(|l| l.positions.keys().cloned()).collect();
     let prices = market::current_prices(&state.http, &mints).await;
@@ -506,8 +710,8 @@ pub async fn summary(State(state): State<AppState>, AuthUser(user): AuthUser, Pa
     })).collect();
     let equity = book.equity(&|m| prices.get(m).copied());
     let curve: Vec<(DateTime<Utc>, f64, f64)> = sqlx::query_as(
-        "SELECT ts, equity_usd, benchmark_usd FROM paper_equity WHERE agent_id = $1 ORDER BY ts",
-    ).bind(id).fetch_all(&mut *conn).await?;
+        "SELECT ts, equity_usd, benchmark_usd FROM paper_equity WHERE agent_id = $1 AND network = $2 ORDER BY ts",
+    ).bind(id).bind(&network).fetch_all(&mut *conn).await?;
     let counts: Vec<(String, i64)> = sqlx::query_as("SELECT kind, count(*) FROM paper_ledger WHERE agent_id = $1 GROUP BY kind").bind(id).fetch_all(&mut *conn).await?;
     let realized: Option<f64> = sqlx::query_scalar("SELECT sum(substring(note from 'realized \\$(-?[0-9.]+)')::float8) FROM paper_ledger WHERE agent_id = $1 AND kind = 'sell'")
         .bind(id).fetch_one(&mut *conn).await?;
@@ -518,15 +722,16 @@ pub async fn summary(State(state): State<AppState>, AuthUser(user): AuthUser, Pa
     let bench_last = curve.last().and_then(|p| p["benchmark"].as_f64());
     Ok(Json(serde_json::json!({
         "status": status,
+        "network": network,
         "started_at": started,
         "config": cfg,
-        "starting_usd": cfg.starting_usd,
+        "starting_usd": starting,
         "equity_usd": equity,
         "cash_usd": book.cash(),
         "reserve_usd": book.reserve,
         "fees_usd": book.fees,
-        "return_pct": if cfg.starting_usd > 0.0 && started.is_some() { Some((equity / cfg.starting_usd - 1.0) * 100.0) } else { None },
-        "benchmark_return_pct": bench_last.filter(|_| started.is_some()).map(|b| (b / cfg.starting_usd - 1.0) * 100.0),
+        "return_pct": if starting > 0.0 && started.is_some() { Some((equity / starting - 1.0) * 100.0) } else { None },
+        "benchmark_return_pct": bench_last.filter(|_| started.is_some() && starting > 0.0).map(|b| (b / starting - 1.0) * 100.0),
         "realized_usd": realized.unwrap_or(0.0),
         "counts": counts.into_iter().collect::<HashMap<_, _>>(),
         "lanes": book.lanes.iter().map(|(l, lane)| serde_json::json!({ "leader": l, "weight": lane.weight, "budget_usd": lane.budget, "cash_usd": lane.cash })).collect::<Vec<_>>(),
@@ -545,13 +750,16 @@ mod tests {
         let agent = Uuid::new_v4();
         let mut rows = Vec::new();
         let mut prev = GENESIS.to_string();
-        for seq in 1..=3 {
+        // A version 1 entry from before networks, then version 2 entries on paper and on devnet.
+        for (seq, version, network, tx) in [(1, 1, "paper", None), (2, 2, "paper", None), (3, 2, "devnet", Some("5xTx"))] {
             let ts = DateTime::from_timestamp_millis(1_700_000_000_000 + seq * 1000).unwrap();
-            let body = canonical(seq, &agent, ts, "buy", "L", "sig", "M", Some(1.0), Some(10.0), Some(0.03), Some(10.0), "jupiter", "", &prev);
+            let v1 = canonical(seq, &agent, ts, "buy", "L", "sig", "M", Some(1.0), Some(10.0), Some(0.03), Some(10.0), "jupiter", "", &prev);
+            let body = if version == 1 { v1 } else { canonical_v2(&v1, network, tx.unwrap_or("")) };
             let hash = hex::encode(Sha256::digest(body.as_bytes()));
             rows.push(LedgerRow { seq, ts, kind: "buy".into(), leader: Some("L".into()), leader_signature: Some("sig".into()), mint: Some("M".into()),
                 token_amount: Some(1.0), usd: Some(10.0), fee_usd: Some(0.03), price_usd: Some(10.0), price_source: Some("jupiter".into()), note: Some(String::new()),
-                prev_hash: prev.clone(), hash: hash.clone(), agent_signature: key.sign_message(hash.as_bytes()).to_string() });
+                prev_hash: prev.clone(), hash: hash.clone(), agent_signature: key.sign_message(hash.as_bytes()).to_string(),
+                network: network.into(), tx_signature: tx.map(String::from), version });
             prev = hash;
         }
         let pk = key.pubkey().to_string();
@@ -559,6 +767,16 @@ mod tests {
         let mut edited = rows.clone();
         edited[1].usd = Some(11.0);
         assert_eq!(verify_chain(&agent, &pk, &edited).1, Some(2));
+        // Version 2 also covers where the trade happened and its transaction.
+        let mut moved = rows.clone();
+        moved[2].network = "mainnet".into();
+        assert_eq!(verify_chain(&agent, &pk, &moved).1, Some(3));
+        let mut retx = rows.clone();
+        retx[2].tx_signature = Some("other".into());
+        assert_eq!(verify_chain(&agent, &pk, &retx).1, Some(3));
+        let mut downgraded = rows.clone();
+        downgraded[2].version = 1;
+        assert_eq!(verify_chain(&agent, &pk, &downgraded).1, Some(3));
         let mut dropped = rows.clone();
         dropped.remove(1);
         assert!(!verify_chain(&agent, &pk, &dropped).0);

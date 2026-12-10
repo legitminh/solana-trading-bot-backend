@@ -116,10 +116,8 @@ pub async fn create(State(state): State<AppState>, AuthUser(user): AuthUser, Jso
             Some(s) => Network::parse(s).ok_or_else(|| ApiError::BadRequest(format!("unknown network {s}")))?,
             None => state.nets.default.ok_or_else(|| ApiError::BadRequest("no chain network is enabled on this server".into()))?,
         };
+        // Mainnet is only listed when MAINNET_ENABLED is set (see networks.rs).
         state.nets.for_agent(n.as_str())?;
-        if n.real_money() {
-            return Err(ApiError::BadRequest("mainnet vaults are not available yet".into()));
-        }
         n
     };
     let key = new_agent_key(&state.cfg.agent_master_key)?;

@@ -21,9 +21,15 @@ function b58decode(s) {
 }
 
 const num = (v) => (v == null ? '' : v.toFixed(9));
-const canonical = (agent, e) =>
-  [e.seq, agent, Date.parse(e.ts), e.kind, e.leader ?? '', e.leader_signature ?? '', e.mint ?? '', num(e.token_amount), num(e.usd), num(e.fee_usd),
-    num(e.price_usd), e.price_source ?? '', e.note ?? '', e.prev_hash].join('|');
+// Version 1 entries (before networks) hash the fields below; version 2 adds the network and the agent's own transaction.
+const canonical = (agent, e) => {
+  const v1 = [e.seq, agent, Date.parse(e.ts), e.kind, e.leader ?? '', e.leader_signature ?? '', e.mint ?? '', num(e.token_amount), num(e.usd), num(e.fee_usd),
+    num(e.price_usd), e.price_source ?? '', e.note ?? '', e.prev_hash];
+  const version = e.version ?? 1;
+  if (version === 1) return v1.join('|');
+  if (version === 2) return [...v1, e.network ?? 'paper', e.tx_signature ?? ''].join('|');
+  throw new Error(`entry ${e.seq}: unknown version ${version}`);
+};
 
 const file = process.argv[2];
 if (!file) { console.error('usage: node verify-ledger.mjs <export.json>'); process.exit(2); }
@@ -43,6 +49,6 @@ for (const [i, e] of doc.entries.entries()) {
   if (m) realized += Number(m[1]);
   prev = e.hash;
 }
-const counts = doc.entries.reduce((c, e) => ((c[e.kind] = (c[e.kind] ?? 0) + 1), c), {});
+const counts = doc.entries.reduce((c, e) => ((c[`${e.network ?? 'paper'}:${e.kind}`] = (c[`${e.network ?? 'paper'}:${e.kind}`] ?? 0) + 1), c), {});
 console.log(`✓ ${doc.entries.length} entries verified for agent ${doc.agent_pubkey}`);
 console.log(`  ${JSON.stringify(counts)} · realized ${realized >= 0 ? '+' : ''}$${realized.toFixed(2)} · head ${prev}`);

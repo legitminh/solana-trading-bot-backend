@@ -274,6 +274,32 @@ fn mock_swaps_buy_and_sell_mirror_tokens_with_the_admin_price() {
     assert!(env.send(&[swap_mock(&env, &stranger.pubkey(), 0, bonk, 1, 1_000_000_000)], &[&stranger, &agent]).is_err());
 }
 
+#[test]
+fn owners_buy_test_usdc_on_test_networks_only() {
+    let buy = |env: &Env, who: &Pubkey, lamports: u64| Instruction {
+        program_id: agent_vault::ID,
+        accounts: accounts::BuyTestUsdc {
+            owner: *who, vault: env.vault, config: config(), usdc_mint: env.usdc, vault_usdc: env.vault_usdc,
+            token_program: spl_token::ID, system_program: system_program::ID,
+        }.to_account_metas(None),
+        data: instruction::BuyTestUsdc { lamports }.data(),
+    };
+    let mut env = setup(false);
+    let owner = env.owner.insecure_clone();
+    // 2 SOL at $150: 300 mock USDC, no per-trade cap (it is the owner's own SOL).
+    env.ok(&[buy(&env, &owner.pubkey(), 2_000_000_000)], &[&owner]);
+    assert_eq!(env.balance(&env.vault_usdc), 300_000_000);
+    // The agent (or anyone else) cannot.
+    let agent = env.agent.insecure_clone();
+    env.svm.airdrop(&agent.pubkey(), 3_000_000_000).unwrap();
+    assert!(env.send(&[buy(&env, &agent.pubkey(), 1_000_000_000)], &[&agent]).is_err());
+
+    // Live networks refuse it.
+    let mut live = setup(true);
+    let owner = live.owner.insecure_clone();
+    live.fails_with(&[buy(&live, &owner.pubkey(), 1_000_000_000)], &[&owner], VaultError::SwapRouteNotImplemented);
+}
+
 // ---------------------------------------------------------------- mainnet (Jupiter)
 
 struct Live {
