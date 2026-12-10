@@ -20,7 +20,7 @@ Phantom wallet ──signs──▶ agent_vault program (on-chain)  ◀──sig
 - **Swaps**: on localnet/devnet the config is a mock config. `trade` moves SOL to the config PDA at an admin-set price (kept near the live SOL/USD price) and mints test USDC into the vault. `swap_mock` buys and sells a "mirror" token of any mainnet mint: the platform key co-signs the amount it priced from mainnet, and mock tokens are minted and burned. On mainnet the config is live: `wrap_sol` moves vault SOL into the vault's wrapped-SOL account and `swap_jupiter` routes a swap through Jupiter v6 with the vault signing. The program then checks that only the named source and destination changed, that the source dropped by at most `amount_in`, the destination rose by at least `min_out`, and no other vault account was in the route.
 - **Fees**: the platform key pays transaction fees for agent trades and administers the program config.
 
-## Copy trading (paper)
+## Copy trading
 
 A second agent kind, `copy`, follows wallets with strong records. It runs with simulated money for now, so it builds evidence before real funds move.
 
@@ -83,13 +83,37 @@ The buttons appear once a provider's client id and secret are set in `.env`:
 
 In production, set `PUBLIC_API_URL` and `FRONTEND_URL` to the real origins and register the matching callback URLs. `node scripts/oauth-smoke.ts` in the frontend repo tests the whole flow against a local mock provider.
 
-## Devnet
+## Networks: paper, devnet and mainnet side by side
+
+One server runs every network at once; each agent lives on one. Paper needs no chain and is always on. A chain network is on when its RPC URL is set:
+
+| Network | Settings | Money |
+| --- | --- | --- |
+| localnet | `LOCALNET_RPC_URL` (Docker sets it to the host's validator) | test |
+| devnet | `DEVNET_RPC_URL=https://api.devnet.solana.com` | test |
+| mainnet | `MAINNET_ENABLED=true`, `MAINNET_RPC_URL`, `MAINNET_PLATFORM_KEYPAIR` | real |
+
+Each network can have its own `…_PLATFORM_KEYPAIR` (test networks fall back to `PLATFORM_KEYPAIR`; mainnet never does) and `…_PUBLIC_RPC_URL` for browsers. Users follow the app's guide at `/docs/agents`: paper, then devnet, then mainnet.
+
+### Devnet
 
 1. Fund the platform key with about 2.5 devnet SOL at <https://faucet.solana.com> (`solana-keygen pubkey onchain/keys/platform.json`).
-2. `./scripts/deploy-devnet.sh`: deploys the program and switches `.env` to devnet.
-3. Restart the server.
+2. `./scripts/deploy-devnet.sh`: deploys the program and turns devnet on in `.env` next to localnet.
+3. Restart the server. It creates devnet's config and test USDC mint, and keeps the test SOL price current.
 
 In Phantom: Settings → Developer settings → Testnet mode → Solana Devnet.
+
+### Mainnet
+
+Mainnet stays off until `MAINNET_ENABLED=true`. Before turning it on:
+
+1. **Audit** `onchain/programs/agent_vault`, especially `swap_jupiter`. The per-trade cap stays at 1 USDC (`MAX_USDC_PER_TRADE`) until then.
+2. **Test `swap_jupiter` on a mainnet fork** with real routes ([surfpool](https://github.com/txtx/surfpool)): buys, sells and SOL conversions, checking the cap, `min_out`, and that funds never leave the vault.
+3. **Deploy** with an upgrade authority held by a [Squads](https://squads.so) multisig, not a single key.
+4. **Keep the mainnet platform key in a key manager** (AWS KMS or similar), not a file. It pays agents' fees and administers the config: price updates and the `set_paused` kill switch. It can never move vault funds.
+5. **Use a paid RPC** (Helius) for `MAINNET_RPC_URL`; the public endpoint rate-limits.
+6. **Decide fees**: the platform key pays every agent transaction.
+7. Set `MAINNET_ENABLED=true` for a small group first. On start the server creates mainnet's live config around real USDC (`init_live_config`). To stop all agent trading at once, pause the network (`Chain::set_paused`).
 
 ## API
 
